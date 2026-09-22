@@ -1,6 +1,6 @@
 {
   "name": "@pm2-webui/agent-core",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -20,16 +20,14 @@
   },
   "dependencies": {
     "@pm2-webui/shared": "workspace:*",
-    "better-sqlite3": "^11.8.1",
     "pm2": "^7.0.4",
-    "ws": "^8.18.0",
-    "zod": "^3.24.2"
+    "ws": "^8.23.0",
+    "zod": "^4.6.6"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.13.4",
     "@types/ws": "^8.5.14",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.6"
+    "vitest": "^4.1.12"
   }
 }

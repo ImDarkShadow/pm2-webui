@@ -25,7 +25,7 @@ function getPackageVersion(): string {
   } catch {
     // fallback
   }
-  return '1.1.2';
+  return '1.2.0';
 }
 
 export const APP_VERSION = getPackageVersion();
