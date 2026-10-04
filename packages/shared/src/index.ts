@@ -5,3 +5,4 @@ export * from './protocol/index.js';
 export * from './rbac/index.js';
 export * from './errors/index.js';
 export * from './version.js';
+export * from './db.js';

@@ -1,5 +1,22 @@
 import { z } from 'zod';
-import { ALLOWED_PM2_PLUGINS } from '../types/index.js';
+import { ALLOWED_PM2_PLUGINS, PermissionAction } from '../types/index.js';
+import { SYSTEM_ROLE_PERMISSIONS } from '../rbac/index.js';
+
+const ALL_PERMISSION_ACTIONS = SYSTEM_ROLE_PERMISSIONS.admin as unknown as readonly [
+  PermissionAction,
+  ...PermissionAction[],
+];
+
+export const HandshakeInitSchema = z.object({
+  agentId: z.string().min(1).max(128),
+  publicKey: z.string().min(1).max(4096),
+  hostname: z.string().min(1).max(255),
+  version: z.string().min(1).max(64),
+  ipAddress: z.string().max(128).optional(),
+  port: z.number().int().min(1).max(65535),
+  joinToken: z.string().max(512).optional(),
+  cpuCores: z.number().int().positive().max(4096).optional(),
+});
 
 // Common Schemas
 export const PaginationQuerySchema = z.object({
@@ -20,7 +37,7 @@ export const ProcessActionRequestSchema = z.object({
   target: z.union([z.string().min(1), z.number().int()]),
   options: z
     .object({
-      env: z.record(z.string()).optional(),
+      env: z.record(z.string(), z.string()).optional(),
       instances: z.number().int().min(1).max(32).optional(),
     })
     .optional(),
@@ -47,25 +64,17 @@ export const ProcessActionTriggerRequestSchema = z.object({
     .min(1)
     .max(100)
     .regex(/^[a-zA-Z0-9_:-]+$/, 'Invalid action name format'),
-  params: z.record(z.unknown()).optional(),
+  params: z.record(z.string(), z.unknown()).optional(),
 });
 
 // PM2 Plugin Schemas (Strictly Allowed Fixed Whitelist)
 export const PluginInstallRequestSchema = z.object({
   pluginName: z.enum(ALLOWED_PM2_PLUGINS, {
-    errorMap: () => ({
-      message: `Plugin must be one of the pre-approved plugins: ${ALLOWED_PM2_PLUGINS.join(', ')}`,
-    }),
+    error: `Plugin must be one of the pre-approved plugins: ${ALLOWED_PM2_PLUGINS.join(', ')}`,
   }),
 });
 
-export const PluginUninstallRequestSchema = z.object({
-  pluginName: z.enum(ALLOWED_PM2_PLUGINS, {
-    errorMap: () => ({
-      message: `Plugin must be one of the pre-approved plugins: ${ALLOWED_PM2_PLUGINS.join(', ')}`,
-    }),
-  }),
-});
+export const PluginUninstallRequestSchema = PluginInstallRequestSchema;
 
 // Metrics Schemas
 
@@ -107,13 +116,33 @@ export const LogTreeQuerySchema = z.object({
 // Auth & User Schemas
 export const RoleNameSchema = z.enum(['admin', 'operator', 'viewer']);
 
+export const CreateUserSchema = z.object({
+  username: z
+    .string()
+    .min(2)
+    .max(50)
+    .regex(/^[a-zA-Z0-9_.-]+$/, 'Invalid username format'),
+  email: z.string().email(),
+  password: z
+    .string()
+    .min(8, 'Password must be at least 8 characters long')
+    .refine((val) => /[A-Za-z]/.test(val) && /[0-9]/.test(val), {
+      message: 'Password must contain both letters and numbers',
+    }),
+  roleName: RoleNameSchema.default('viewer'),
+});
+
+export const UpdateUserRoleSchema = z.object({
+  roleName: RoleNameSchema,
+});
+
 export const LoginRequestSchema = z.object({
   username: z.string().min(1),
   password: z.string().min(6),
 });
 
 export const RefreshTokenRequestSchema = z.object({
-  refreshToken: z.string().min(1),
+  refreshToken: z.string().min(1).optional(),
 });
 
 
@@ -135,7 +164,10 @@ export const GlobalSettingsSchema = z.object({
   alertWebhooks: z
     .array(
       z.object({
-        url: z.string().url(),
+        url: z
+          .string()
+          .url()
+          .refine((u) => /^https?:\/\//i.test(u), 'Webhook URL must use http or https'),
         type: z.enum(['slack', 'discord', 'generic']),
         events: z.array(z.enum(['crash', 'high_cpu', 'offline'])),
       }),
@@ -144,6 +176,35 @@ export const GlobalSettingsSchema = z.object({
 });
 
 // Git Deployment Schemas
+export const GitBranchSchema = z
+  .string()
+  .min(1)
+  .max(100)
+  .regex(/^[a-zA-Z0-9/_.-]+$/, 'Invalid branch name format')
+  .refine(
+    (b) =>
+      !b.startsWith('-') &&
+      !b.startsWith('/') &&
+      !b.endsWith('/') &&
+      !b.endsWith('.') &&
+      !b.endsWith('.lock') &&
+      !b.includes('..') &&
+      !b.includes('//'),
+    'Invalid git branch reference',
+  );
+
+export const GitRepoUrlSchema = z
+  .string()
+  .min(1)
+  .max(500)
+  .regex(/^(https?:\/\/|git@|ssh:\/\/)[^\s;`$|&><]+$/, 'Invalid repository URL');
+
+export const GitCommitHashSchema = z
+  .string()
+  .min(4)
+  .max(64)
+  .regex(/^[a-fA-F0-9]+$/, 'Invalid commit hash format');
+
 export const CreateGitAppSchema = z.object({
   name: z
     .string()
@@ -151,39 +212,22 @@ export const CreateGitAppSchema = z.object({
     .max(100)
     .regex(/^[a-zA-Z0-9_\-.]+$/, 'Invalid process name format'),
   nodeId: z.string().min(1),
-  repoUrl: z.string().min(1),
-  branch: z.string().min(1).default('main'),
+  repoUrl: GitRepoUrlSchema,
+  branch: GitBranchSchema.default('main'),
   installCommand: z.string().max(500).optional(),
   buildCommand: z.string().max(500).optional(),
   startScript: z.string().min(1).max(500).default('index.js'),
   execMode: z.enum(['fork_mode', 'cluster_mode']).default('fork_mode'),
   instances: z.number().int().min(1).max(32).default(1),
-  env: z.record(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
   autoDeploy: z.boolean().default(false),
 });
 
-export const UpdateGitAppSchema = z.object({
-  name: z
-    .string()
-    .min(1)
-    .max(100)
-    .regex(/^[a-zA-Z0-9_\-.]+$/, 'Invalid process name format')
-    .optional(),
-  nodeId: z.string().min(1).optional(),
-  repoUrl: z.string().min(1).optional(),
-  branch: z.string().min(1).optional(),
-  installCommand: z.string().max(500).optional(),
-  buildCommand: z.string().max(500).optional(),
-  startScript: z.string().min(1).max(500).optional(),
-  execMode: z.enum(['fork_mode', 'cluster_mode']).optional(),
-  instances: z.number().int().min(1).max(32).optional(),
-  env: z.record(z.string()).optional(),
-  autoDeploy: z.boolean().optional(),
-});
+export const UpdateGitAppSchema = CreateGitAppSchema.partial();
 
 export const DeployTriggerSchema = z.object({
-  branch: z.string().min(1).optional(),
-  commitHash: z.string().min(4).max(64).optional(),
+  branch: GitBranchSchema.optional(),
+  commitHash: GitCommitHashSchema.optional(),
 });
 
 
@@ -205,15 +249,17 @@ export const Disable2FASchema = z.object({
 
 export const CreateApiTokenSchema = z.object({
   name: z.string().min(1, 'Token name is required').max(50),
-  permissions: z.array(z.string()).min(1, 'At least one permission is required'),
+  permissions: z
+    .array(z.enum(ALL_PERMISSION_ACTIONS))
+    .min(1, 'At least one permission is required'),
   expiresInDays: z.number().int().min(1).max(365).optional(),
 });
 
 // Cluster-Wide Multi-Node Schemas
 export const ClusterDeploySchema = z.object({
   targetNodeIds: z.array(z.string()).optional(),
-  branch: z.string().min(1).optional(),
-  commitHash: z.string().min(4).max(64).optional(),
+  branch: GitBranchSchema.optional(),
+  commitHash: GitCommitHashSchema.optional(),
   strategy: z.enum(['parallel', 'rolling']).default('parallel'),
 });
 

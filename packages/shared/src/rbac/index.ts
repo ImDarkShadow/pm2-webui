@@ -105,9 +105,6 @@ export const canUserPerformAction = (options: CheckPermissionOptions): boolean =
       if (perm.resourceScope === targetScope) {
         return true;
       }
-      if (targetScope.startsWith('node:') && perm.resourceScope.startsWith('group:')) {
-        return true;
-      }
     }
   }
 

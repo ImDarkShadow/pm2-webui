@@ -105,6 +105,15 @@ export const verifyDelegationToken = (options: {
   }
 
   const [headerB64, payloadB64, signatureB64] = parts;
+  try {
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as { alg?: string };
+    if (header.alg !== 'EdDSA') {
+      return err(createAppError('UNAUTHORIZED', 'Unsupported delegation token algorithm'));
+    }
+  } catch {
+    return err(createAppError('UNAUTHORIZED', 'Malformed delegation token header'));
+  }
+
   const unsignedToken = `${headerB64}.${payloadB64}`;
   const rawSignatureB64 = Buffer.from(signatureB64, 'base64url').toString('base64');
 
@@ -118,7 +127,17 @@ export const verifyDelegationToken = (options: {
     const payload = JSON.parse(payloadJson) as DelegationTokenPayload;
 
     const now = Math.floor(Date.now() / 1000);
-    if (payload.exp < now) {
+    if (
+      typeof payload.sub !== 'string' ||
+      !payload.sub ||
+      typeof payload.nodeId !== 'string' ||
+      !payload.nodeId ||
+      !Array.isArray(payload.permissions) ||
+      !payload.permissions.every((p) => typeof p === 'string')
+    ) {
+      return err(createAppError('UNAUTHORIZED', 'Malformed delegation token payload claims'));
+    }
+    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp < now) {
       return err(createAppError('UNAUTHORIZED', 'Delegation token has expired'));
     }
 
@@ -132,6 +151,49 @@ export const verifyDelegationToken = (options: {
       createAppError('UNAUTHORIZED', 'Malformed delegation token payload', undefined, error),
     );
   }
+};
+
+export interface X25519KeyPair {
+  readonly publicKey: string; // Base64 DER SPKI
+  readonly privateKey: string; // Base64 DER PKCS8
+}
+
+export const generateX25519KeyPair = (): X25519KeyPair => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('x25519', {
+    publicKeyEncoding: { type: 'spki', format: 'der' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'der' },
+  });
+  return {
+    publicKey: publicKey.toString('base64'),
+    privateKey: privateKey.toString('base64'),
+  };
+};
+
+export const deriveRelaySessionKey = (
+  localPrivateKeyBase64: string,
+  remotePublicKeyBase64: string,
+  salt: string,
+): Buffer => {
+  const priv = crypto.createPrivateKey({
+    key: Buffer.from(localPrivateKeyBase64, 'base64'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  const pub = crypto.createPublicKey({
+    key: Buffer.from(remotePublicKeyBase64, 'base64'),
+    format: 'der',
+    type: 'spki',
+  });
+  const sharedSecret = crypto.diffieHellman({ privateKey: priv, publicKey: pub });
+  return Buffer.from(
+    crypto.hkdfSync(
+      'sha256',
+      sharedSecret,
+      Buffer.from(salt, 'utf8'),
+      Buffer.from('pm2-webui-relay-e2ee-v1', 'utf8'),
+      32,
+    ),
+  );
 };
 
 export * from './totp.js';

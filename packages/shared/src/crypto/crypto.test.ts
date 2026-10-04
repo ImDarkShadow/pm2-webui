@@ -6,6 +6,10 @@ import {
   generateChallenge,
   issueDelegationToken,
   verifyDelegationToken,
+  generateX25519KeyPair,
+  deriveRelaySessionKey,
+  encryptWithKey,
+  decryptWithKey,
 } from './index.js';
 
 describe('Shared Cryptographic Engine', () => {
@@ -107,5 +111,27 @@ describe('Shared Cryptographic Engine', () => {
         expect(verifyResult.error.code).toBe('UNAUTHORIZED');
       }
     }
+  });
+
+  it('derives matching X25519 session keys and encrypts/decrypts relay envelopes with AES-256-GCM', () => {
+    const masterEcdh = generateX25519KeyPair();
+    const agentEcdh = generateX25519KeyPair();
+    const challenge = generateChallenge();
+
+    const masterKey = deriveRelaySessionKey(masterEcdh.privateKey, agentEcdh.publicKey, challenge);
+    const agentKey = deriveRelaySessionKey(agentEcdh.privateKey, masterEcdh.publicKey, challenge);
+    expect(masterKey.equals(agentKey)).toBe(true);
+    expect(masterKey.length).toBe(32);
+
+    const envelope = encryptWithKey('{"secret":"top"}', agentKey);
+    expect(decryptWithKey(envelope, masterKey)).toBe('{"secret":"top"}');
+
+    const wrongKey = deriveRelaySessionKey(
+      generateX25519KeyPair().privateKey,
+      agentEcdh.publicKey,
+      challenge,
+    );
+    expect(() => decryptWithKey(envelope, wrongKey)).toThrow();
+    expect(() => decryptWithKey(`${envelope}tamper`, masterKey)).toThrow();
   });
 });

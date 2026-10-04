@@ -32,6 +32,7 @@ export const WSMessageType = {
   RELAY_TUNNEL_OPEN: 'relay:tunnel:open',
   RELAY_TUNNEL_DATA: 'relay:tunnel:data',
   RELAY_TUNNEL_CLOSE: 'relay:tunnel:close',
+  ENCRYPTED_ENVELOPE: 'relay:encrypted',
 } as const;
 
 export type WSMessageType = (typeof WSMessageType)[keyof typeof WSMessageType];
@@ -65,11 +66,14 @@ export interface HandshakeInitPayload {
 export interface HandshakeChallengePayload {
   readonly challenge: string;
   readonly masterPublicKey: string;
+  readonly ecdhPublicKey?: string;
+  readonly masterSignature?: string;
 }
 
 export interface HandshakeResponsePayload {
   readonly signature: string;
   readonly timestamp: number;
+  readonly ecdhPublicKey?: string;
 }
 
 export interface HandshakeAckPayload {

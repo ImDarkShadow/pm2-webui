@@ -76,6 +76,8 @@ export interface ProcessInfo {
   readonly instances?: number; // Number of cluster instances
   readonly availableActions?: readonly string[]; // Advertised custom axm actions
   readonly customProbes?: Record<string, CustomProbeValue>;
+  // PM2 namespace/grouping
+  readonly namespace?: string;
   // Auto-Detected Git Details
   readonly git?: ProcessGitInfo;
   // Node Hardware Capacity
