@@ -12,7 +12,6 @@ export * from './metrics/index.js';
 export * from './logging/index.js';
 export * from './deploy/index.js';
 export * from './transport/masterWsClient.js';
-export * from './transport/agentWsServer.js';
 export * from './createAgentCore.js';
 
 export interface StartAgentResult {

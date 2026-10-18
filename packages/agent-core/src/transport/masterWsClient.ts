@@ -1,4 +1,5 @@
 import WebSocket from 'ws';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import {
   WSMessage,
@@ -7,8 +8,12 @@ import {
   HandshakeChallengePayload,
   HandshakeResponsePayload,
   HandshakeAckPayload,
-  ProcessActionRequest,
   signData,
+  verifyData,
+  generateX25519KeyPair,
+  deriveRelaySessionKey,
+  encryptWithKey,
+  decryptWithKey,
   MetricFrame,
   CrashEvent,
   ErrorTraceItem,
@@ -21,6 +26,7 @@ import { MetricsCollector } from '../metrics/index.js';
 import { AgentMetricsRepo } from '../db/repos/agentMetricsRepo.js';
 import { AgentErrorTraceRepo } from '../db/repos/agentErrorTraceRepo.js';
 import { AgentCrashRepo } from '../db/repos/agentCrashRepo.js';
+import { DeployEngine } from '../deploy/index.js';
 import {
   getProcessCommitHistory,
   executeProcessGitPull,
@@ -29,6 +35,7 @@ import {
 
 export interface MasterWsClientDeps {
   readonly masterWsUrl: string;
+  readonly masterPublicKey?: string;
   readonly agentId: string;
   readonly hostname: string;
   readonly ipAddress?: string;
@@ -36,6 +43,7 @@ export interface MasterWsClientDeps {
   readonly joinToken?: string;
   readonly agentMetaRepo: AgentMetaRepo;
   readonly pm2Manager: Pm2Manager;
+  readonly deployEngine?: DeployEngine;
   readonly logEngine: LogEngine;
   readonly metricsCollector?: MetricsCollector;
   readonly metricsRepo?: AgentMetricsRepo;
@@ -63,6 +71,7 @@ export interface MasterWsClient {
 export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient => {
   const {
     masterWsUrl,
+    masterPublicKey,
     agentId,
     hostname,
     ipAddress,
@@ -70,6 +79,7 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
     joinToken,
     agentMetaRepo,
     pm2Manager,
+    deployEngine,
     logEngine,
     metricsCollector,
     metricsRepo,
@@ -81,36 +91,94 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
 
   let ws: WebSocket | null = null;
   let heartbeatTimer: NodeJS.Timeout | null = null;
+  let reconnectTimer: NodeJS.Timeout | null = null;
   let reconnectAttempts = 0;
   let isClosedExplicitly = false;
   let enrolled = false;
+  let sessionKey: Buffer | null = null;
+  let pendingSessionKey: Buffer | null = null;
 
   const send = (msg: WSMessage) => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (sessionKey) {
+      const envelope: WSMessage<string> = {
+        id: msg.id,
+        type: WSMessageType.ENCRYPTED_ENVELOPE,
+        payload: encryptWithKey(JSON.stringify(msg), sessionKey),
+        timestamp: Date.now(),
+      };
+      ws.send(JSON.stringify(envelope));
+    } else {
       ws.send(JSON.stringify(msg));
     }
   };
 
   const handleMessage = async (dataStr: string) => {
     try {
-      const msg = JSON.parse(dataStr) as WSMessage<any>;
+      const outer = JSON.parse(dataStr) as WSMessage<any>;
+      let msg = outer;
+      if (sessionKey) {
+        if (outer.type !== WSMessageType.ENCRYPTED_ENVELOPE || typeof outer.payload !== 'string') {
+          logger?.warn(`Rejected unencrypted frame (${outer.type}) on E2EE session`);
+          return;
+        }
+        msg = JSON.parse(decryptWithKey(outer.payload, sessionKey)) as WSMessage<any>;
+      }
 
       switch (msg.type) {
         case WSMessageType.AGENT_HANDSHAKE_CHALLENGE: {
           const challengePayload = msg.payload as HandshakeChallengePayload;
-          agentMetaRepo.saveMasterPublicKey(challengePayload.masterPublicKey);
+          const existingMasterRes = agentMetaRepo.getMasterPublicKey();
+          const pinnedKey =
+            masterPublicKey || (existingMasterRes.ok ? existingMasterRes.value : null);
+
+          if (pinnedKey && pinnedKey !== challengePayload.masterPublicKey) {
+            logger?.error(
+              'Master public key mismatch against pinned key! Rejecting handshake.',
+            );
+            onStatusChange?.('disconnected');
+            disconnect();
+            break;
+          }
+
+          if (
+            !challengePayload.ecdhPublicKey ||
+            !challengePayload.masterSignature ||
+            !verifyData(
+              `${challengePayload.challenge}:${challengePayload.ecdhPublicKey}`,
+              challengePayload.masterSignature,
+              challengePayload.masterPublicKey,
+            )
+          ) {
+            logger?.error('Master challenge missing valid ECDHE key or signature! Rejecting.');
+            onStatusChange?.('disconnected');
+            disconnect();
+            break;
+          }
+
+          if (!pinnedKey) {
+            agentMetaRepo.saveMasterPublicKey(challengePayload.masterPublicKey);
+          }
 
           const keyPairRes = agentMetaRepo.getKeyPair();
           if (!keyPairRes.ok || !keyPairRes.value) return;
 
+          const agentEcdh = generateX25519KeyPair();
+          pendingSessionKey = deriveRelaySessionKey(
+            agentEcdh.privateKey,
+            challengePayload.ecdhPublicKey,
+            challengePayload.challenge,
+          );
+
           const timestamp = Date.now();
-          const dataToSign = `${challengePayload.challenge}:${timestamp}`;
+          const dataToSign = `${challengePayload.challenge}:${timestamp}:${agentEcdh.publicKey}:${challengePayload.ecdhPublicKey}`;
           const sigRes = signData(dataToSign, keyPairRes.value.privateKey);
 
           if (sigRes.ok) {
             const respPayload: HandshakeResponsePayload = {
               signature: sigRes.value,
               timestamp,
+              ecdhPublicKey: agentEcdh.publicKey,
             };
             send({
               id: msg.id,
@@ -126,7 +194,14 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
         case WSMessageType.AGENT_HANDSHAKE_ACK: {
           const ackPayload = msg.payload as HandshakeAckPayload;
           logger?.info(`Master handshake ACK received. Enrolled status: ${ackPayload.status}`);
-          if (ackPayload.status === 'online' || ackPayload.status === 'pending') {
+          if (ackPayload.status === 'online') {
+            sessionKey = pendingSessionKey;
+            pendingSessionKey = null;
+            enrolled = true;
+            onStatusChange?.('enrolled');
+            startHeartbeat();
+          } else if (ackPayload.status === 'pending') {
+            pendingSessionKey = null;
             enrolled = true;
             onStatusChange?.('enrolled');
           }
@@ -145,14 +220,101 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
         }
 
         case WSMessageType.PROCESS_ACTION_REQ: {
-          const actionReq = msg.payload as ProcessActionRequest;
-          const result = await pm2Manager.executeAction(actionReq);
-          send({
-            id: msg.id,
-            type: WSMessageType.PROCESS_ACTION_RES,
-            payload: result,
-            timestamp: Date.now(),
-          });
+          const actionReq = msg.payload as any;
+          if (actionReq.action === 'deploy') {
+            if (!deployEngine) {
+              send({
+                id: msg.id,
+                type: WSMessageType.PROCESS_ACTION_RES,
+                payload: { success: false, error: 'DeployEngine not configured on this agent' },
+                timestamp: Date.now(),
+              });
+              break;
+            }
+            const app = actionReq.app || {
+              id: actionReq.appId || actionReq.target,
+              name: actionReq.target,
+              branch: actionReq.branch || actionReq.options?.branch || 'main',
+              repoUrl: actionReq.repoUrl,
+            };
+            const depRes = await deployEngine.deployApp(app, {
+              commitHash: actionReq.commitHash || actionReq.options?.commitHash,
+              branch: actionReq.branch || actionReq.options?.branch,
+              triggerType: actionReq.triggerType || 'manual',
+              triggeredByUsername: actionReq.triggeredByUsername || 'Cluster Orchestrator',
+            });
+            send({
+              id: msg.id,
+              type: WSMessageType.PROCESS_ACTION_RES,
+              payload: depRes.ok
+                ? { success: true, deployment: depRes.value }
+                : { success: false, error: depRes.error.message },
+              timestamp: Date.now(),
+            });
+          } else if (actionReq.action === 'rollback') {
+            if (!deployEngine) {
+              send({
+                id: msg.id,
+                type: WSMessageType.PROCESS_ACTION_RES,
+                payload: { success: false, error: 'DeployEngine not configured on this agent' },
+                timestamp: Date.now(),
+              });
+              break;
+            }
+            const app = actionReq.app || {
+              id: actionReq.appId || actionReq.target,
+              name: actionReq.target,
+            };
+            const releaseId =
+              actionReq.releaseId || actionReq.options?.releaseId || actionReq.commitHash || '';
+            const rollbackRes = await deployEngine.rollbackApp(app, releaseId, {
+              triggeredByUsername: actionReq.triggeredByUsername || 'Cluster Orchestrator',
+            });
+            send({
+              id: msg.id,
+              type: WSMessageType.PROCESS_ACTION_RES,
+              payload: rollbackRes.ok
+                ? { success: true, deployment: rollbackRes.value }
+                : { success: false, error: rollbackRes.error.message },
+              timestamp: Date.now(),
+            });
+          } else if (actionReq.action === 'trigger') {
+            const actionName = actionReq.actionName || actionReq.options?.env?.actionName;
+            let params = actionReq.params;
+            if (!params && actionReq.options?.env?.params) {
+              try {
+                params = JSON.parse(actionReq.options.env.params);
+              } catch {
+                params = undefined;
+              }
+            }
+            let pmId = typeof actionReq.target === 'number'
+              ? actionReq.target
+              : /^\d+$/.test(String(actionReq.target))
+                ? Number(actionReq.target)
+                : NaN;
+            if (Number.isNaN(pmId)) {
+              const desc = await pm2Manager.describeProcess(String(actionReq.target), 'high');
+              if (desc.ok && desc.value) pmId = desc.value.pmId;
+            }
+            const result = Number.isNaN(pmId)
+              ? { ok: false, error: { code: 'NOT_FOUND', message: `Process "${actionReq.target}" not found` } }
+              : await pm2Manager.triggerAction(pmId, actionName, params, 'high');
+            send({
+              id: msg.id,
+              type: WSMessageType.PROCESS_ACTION_RES,
+              payload: result,
+              timestamp: Date.now(),
+            });
+          } else {
+            const result = await pm2Manager.executeAction(actionReq);
+            send({
+              id: msg.id,
+              type: WSMessageType.PROCESS_ACTION_RES,
+              payload: result,
+              timestamp: Date.now(),
+            });
+          }
           break;
         }
 
@@ -163,68 +325,58 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
             method: string;
             body?: any;
           };
+          const tunnelPath = (openPayload.path || '').split('?')[0] || '';
+          const replyTunnel = (data: unknown) =>
+            send({
+              id: msg.id,
+              type: WSMessageType.RELAY_TUNNEL_DATA,
+              payload: {
+                tunnelId: openPayload.tunnelId,
+                chunk: JSON.stringify(data),
+                isFinal: true,
+              },
+              timestamp: Date.now(),
+            });
 
-          if (openPayload.path.includes('/logs')) {
+          if (tunnelPath === '/logs/tree') {
+            const summariesRes = logEngine.querySummaries(
+              openPayload.body?.processName,
+              openPayload.body?.granularity,
+              openPayload.body?.from,
+              openPayload.body?.to,
+            );
+            replyTunnel(summariesRes.ok ? summariesRes.value : []);
+          } else if (tunnelPath === '/logs') {
             const queryRes = logEngine.queryRawLogs({
               processName: openPayload.body?.processName || 'all',
               stream: openPayload.body?.stream || 'both',
+              from: openPayload.body?.from,
+              to: openPayload.body?.to,
               search: openPayload.body?.search,
+              isRegex: openPayload.body?.isRegex,
               limit: openPayload.body?.limit || 100,
+              offset: openPayload.body?.offset || 0,
             });
-            send({
-              id: msg.id,
-              type: WSMessageType.RELAY_TUNNEL_DATA,
-              payload: {
-                tunnelId: openPayload.tunnelId,
-                chunk: JSON.stringify(queryRes.ok ? queryRes.value.lines : []),
-                isFinal: true,
-              },
-              timestamp: Date.now(),
-            });
-          } else if (openPayload.path.includes('/crashes')) {
-            const crashRes = crashRepo ? crashRepo.list(openPayload.body?.processName, openPayload.body?.limit || 50) : { ok: true, value: [] };
-            send({
-              id: msg.id,
-              type: WSMessageType.RELAY_TUNNEL_DATA,
-              payload: {
-                tunnelId: openPayload.tunnelId,
-                chunk: JSON.stringify(crashRes.ok ? crashRes.value : []),
-                isFinal: true,
-              },
-              timestamp: Date.now(),
-            });
-          } else if (openPayload.path.includes('/errors')) {
-            if (openPayload.method === 'POST' && openPayload.path.includes('/resolve')) {
-              const match = openPayload.path.match(/\/errors\/([^/]+)\/resolve/);
+            replyTunnel(queryRes.ok ? queryRes.value : { lines: [], total: 0 });
+          } else if (tunnelPath === '/crashes') {
+            const crashRes = crashRepo
+              ? crashRepo.list(openPayload.body?.processName, openPayload.body?.limit || 50)
+              : { ok: true, value: [] };
+            replyTunnel(crashRes.ok ? crashRes.value : []);
+          } else if (tunnelPath === '/errors' || tunnelPath.match(/^\/errors\/[^/]+\/resolve$/)) {
+            if (openPayload.method === 'POST' && tunnelPath.endsWith('/resolve')) {
+              const match = tunnelPath.match(/^\/errors\/([^/]+)\/resolve$/);
               if (match && match[1] && errorTraceRepo) {
                 errorTraceRepo.resolve(decodeURIComponent(match[1]));
               }
-              send({
-                id: msg.id,
-                type: WSMessageType.RELAY_TUNNEL_DATA,
-                payload: {
-                  tunnelId: openPayload.tunnelId,
-                  chunk: JSON.stringify({ success: true }),
-                  isFinal: true,
-                },
-                timestamp: Date.now(),
-              });
+              replyTunnel({ success: true });
             } else {
               const filter = openPayload.body || {};
               const tracesRes = errorTraceRepo ? errorTraceRepo.list(filter) : { ok: true, value: [] };
-              send({
-                id: msg.id,
-                type: WSMessageType.RELAY_TUNNEL_DATA,
-                payload: {
-                  tunnelId: openPayload.tunnelId,
-                  chunk: JSON.stringify(tracesRes.ok ? tracesRes.value : []),
-                  isFinal: true,
-                },
-                timestamp: Date.now(),
-              });
+              replyTunnel(tracesRes.ok ? tracesRes.value : []);
             }
-          } else if (openPayload.path.includes('/processes/') && openPayload.path.includes('/metrics')) {
-            const match = openPayload.path.match(/\/processes\/([^/]+)\/metrics/);
+          } else if (tunnelPath.match(/^\/processes\/[^/]+\/metrics$/)) {
+            const match = tunnelPath.match(/^\/processes\/([^/]+)\/metrics$/);
             const procName = match && match[1] ? decodeURIComponent(match[1]) : '';
             const fromTs = openPayload.body?.from || Date.now() - 24 * 60 * 60 * 1000;
             const toTs = openPayload.body?.to || Date.now();
@@ -243,167 +395,49 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
               for (const item of recentProc) map.set(item.timestamp, item);
               history = Array.from(map.values()).sort((a, b) => a.timestamp - b.timestamp);
             }
-
-            send({
-              id: msg.id,
-              type: WSMessageType.RELAY_TUNNEL_DATA,
-              payload: {
-                tunnelId: openPayload.tunnelId,
-                chunk: JSON.stringify(history),
-                isFinal: true,
-              },
-              timestamp: Date.now(),
-            });
-          } else if (openPayload.path.includes('/processes/') && openPayload.path.includes('/git/commits')) {
-            const match = openPayload.path.match(/\/processes\/([^/]+)\/git\/commits/);
+            replyTunnel(history);
+          } else if (tunnelPath.match(/^\/processes\/[^/]+\/git\/(commits|pull|rollback)$/)) {
+            const match = tunnelPath.match(/^\/processes\/([^/]+)\/git\/(commits|pull|rollback)$/);
             const procName = match && match[1] ? decodeURIComponent(match[1]) : '';
+            const gitOp = match?.[2];
             const listRes = await pm2Manager.listProcesses('high');
             const proc = listRes.ok
               ? listRes.value.find((p) => p.name === procName || String(p.pmId) === procName)
               : null;
             if (!proc || !proc.cwd) {
-              send({
-                id: msg.id,
-                type: WSMessageType.RELAY_TUNNEL_DATA,
-                payload: {
-                  tunnelId: openPayload.tunnelId,
-                  chunk: JSON.stringify({ error: `Process "${procName}" or working directory not found` }),
-                  isFinal: true,
-                },
-                timestamp: Date.now(),
-              });
+              replyTunnel({ error: `Process "${procName}" or working directory not found` });
               break;
             }
-            const limit = openPayload.body?.limit || 20;
-            const commitsRes = await getProcessCommitHistory(proc.cwd, limit);
-            send({
-              id: msg.id,
-              type: WSMessageType.RELAY_TUNNEL_DATA,
-              payload: {
-                tunnelId: openPayload.tunnelId,
-                chunk: JSON.stringify(commitsRes.ok ? commitsRes.value : { error: commitsRes.error.message }),
-                isFinal: true,
-              },
-              timestamp: Date.now(),
-            });
-          } else if (openPayload.path.includes('/processes/') && openPayload.path.includes('/git/pull')) {
-            const match = openPayload.path.match(/\/processes\/([^/]+)\/git\/pull/);
-            const procName = match && match[1] ? decodeURIComponent(match[1]) : '';
-            const listRes = await pm2Manager.listProcesses('high');
-            const proc = listRes.ok
-              ? listRes.value.find((p) => p.name === procName || String(p.pmId) === procName)
-              : null;
-            if (!proc || !proc.cwd) {
-              send({
-                id: msg.id,
-                type: WSMessageType.RELAY_TUNNEL_DATA,
-                payload: {
-                  tunnelId: openPayload.tunnelId,
-                  chunk: JSON.stringify({ error: `Process "${procName}" or working directory not found` }),
-                  isFinal: true,
-                },
-                timestamp: Date.now(),
-              });
-              break;
+            if (gitOp === 'commits') {
+              const commitsRes = await getProcessCommitHistory(proc.cwd, openPayload.body?.limit || 20);
+              replyTunnel(commitsRes.ok ? commitsRes.value : { error: commitsRes.error.message });
+            } else if (gitOp === 'pull') {
+              const rebase = openPayload.body?.rebase !== false;
+              const pullRes = await executeProcessGitPull(proc.cwd, rebase);
+              if (!pullRes.ok) {
+                replyTunnel({ error: pullRes.error.message });
+                break;
+              }
+              await pm2Manager.executeAction({ action: 'restart', target: proc.pmId }, 'high');
+              replyTunnel({ success: true, ...pullRes.value });
+            } else {
+              const commitHash = openPayload.body?.commitHash;
+              if (!commitHash) {
+                replyTunnel({ error: 'Commit hash is required for rollback' });
+                break;
+              }
+              const rollbackRes = await executeProcessGitRollback(proc.cwd, commitHash);
+              if (!rollbackRes.ok) {
+                replyTunnel({ error: rollbackRes.error.message });
+                break;
+              }
+              await pm2Manager.executeAction({ action: 'restart', target: proc.pmId }, 'high');
+              replyTunnel({ success: true, ...rollbackRes.value });
             }
-            const rebase = openPayload.body?.rebase !== false;
-            const pullRes = await executeProcessGitPull(proc.cwd, rebase);
-            if (!pullRes.ok) {
-              send({
-                id: msg.id,
-                type: WSMessageType.RELAY_TUNNEL_DATA,
-                payload: {
-                  tunnelId: openPayload.tunnelId,
-                  chunk: JSON.stringify({ error: pullRes.error.message }),
-                  isFinal: true,
-                },
-                timestamp: Date.now(),
-              });
-              break;
-            }
-            await pm2Manager.executeAction({ action: 'restart', target: proc.pmId }, 'high');
-            send({
-              id: msg.id,
-              type: WSMessageType.RELAY_TUNNEL_DATA,
-              payload: {
-                tunnelId: openPayload.tunnelId,
-                chunk: JSON.stringify({ success: true, ...pullRes.value }),
-                isFinal: true,
-              },
-              timestamp: Date.now(),
-            });
-          } else if (openPayload.path.includes('/processes/') && openPayload.path.includes('/git/rollback')) {
-            const match = openPayload.path.match(/\/processes\/([^/]+)\/git\/rollback/);
-            const procName = match && match[1] ? decodeURIComponent(match[1]) : '';
-            const listRes = await pm2Manager.listProcesses('high');
-            const proc = listRes.ok
-              ? listRes.value.find((p) => p.name === procName || String(p.pmId) === procName)
-              : null;
-            if (!proc || !proc.cwd) {
-              send({
-                id: msg.id,
-                type: WSMessageType.RELAY_TUNNEL_DATA,
-                payload: {
-                  tunnelId: openPayload.tunnelId,
-                  chunk: JSON.stringify({ error: `Process "${procName}" or working directory not found` }),
-                  isFinal: true,
-                },
-                timestamp: Date.now(),
-              });
-              break;
-            }
-            const commitHash = openPayload.body?.commitHash;
-            if (!commitHash) {
-              send({
-                id: msg.id,
-                type: WSMessageType.RELAY_TUNNEL_DATA,
-                payload: {
-                  tunnelId: openPayload.tunnelId,
-                  chunk: JSON.stringify({ error: 'Commit hash is required for rollback' }),
-                  isFinal: true,
-                },
-                timestamp: Date.now(),
-              });
-              break;
-            }
-            const rollbackRes = await executeProcessGitRollback(proc.cwd, commitHash);
-            if (!rollbackRes.ok) {
-              send({
-                id: msg.id,
-                type: WSMessageType.RELAY_TUNNEL_DATA,
-                payload: {
-                  tunnelId: openPayload.tunnelId,
-                  chunk: JSON.stringify({ error: rollbackRes.error.message }),
-                  isFinal: true,
-                },
-                timestamp: Date.now(),
-              });
-              break;
-            }
-            await pm2Manager.executeAction({ action: 'restart', target: proc.pmId }, 'high');
-            send({
-              id: msg.id,
-              type: WSMessageType.RELAY_TUNNEL_DATA,
-              payload: {
-                tunnelId: openPayload.tunnelId,
-                chunk: JSON.stringify({ success: true, ...rollbackRes.value }),
-                isFinal: true,
-              },
-              timestamp: Date.now(),
-            });
-          } else if (openPayload.path.includes('/processes')) {
+          } else if (tunnelPath === '/processes') {
             const listRes = await pm2Manager.listProcesses('normal');
-            send({
-              id: msg.id,
-              type: WSMessageType.RELAY_TUNNEL_DATA,
-              payload: {
-                tunnelId: openPayload.tunnelId,
-                chunk: JSON.stringify(listRes.ok ? listRes.value : []),
-                isFinal: true,
-              },
-              timestamp: Date.now(),
-            });
-          } else if (openPayload.path.includes('/metrics')) {
+            replyTunnel(listRes.ok ? listRes.value : []);
+          } else if (tunnelPath === '/metrics') {
             let currentMetric: any = null;
             let historyList: any[] = [];
 
@@ -425,13 +459,9 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
               }
 
               const map = new Map<number, any>();
-              for (const item of dbHistory) {
-                map.set(item.timestamp, item);
-              }
+              for (const item of dbHistory) map.set(item.timestamp, item);
               if (toTs >= Date.now() - 15 * 60 * 1000 && !bucketMs) {
-                for (const item of recent) {
-                  map.set(item.timestamp, item);
-                }
+                for (const item of recent) map.set(item.timestamp, item);
               }
               historyList = Array.from(map.values()).sort((a, b) => a.timestamp - b.timestamp);
 
@@ -440,20 +470,82 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
                 historyList = historyList.slice(-limit);
               }
             }
-
-            send({
-              id: msg.id,
-              type: WSMessageType.RELAY_TUNNEL_DATA,
-              payload: {
-                tunnelId: openPayload.tunnelId,
-                chunk: JSON.stringify({
-                  current: currentMetric,
-                  history: historyList,
-                }),
-                isFinal: true,
-              },
-              timestamp: Date.now(),
-            });
+            replyTunnel({ current: currentMetric, history: historyList });
+          } else if (tunnelPath === '/plugins' || tunnelPath === '/plugins/install' || tunnelPath === '/plugins/uninstall') {
+            if (openPayload.method === 'POST' && tunnelPath === '/plugins/install') {
+              const res = await pm2Manager.installPlugin(openPayload.body?.pluginName);
+              replyTunnel(res.ok ? { success: true } : { error: res.error.message });
+            } else if (openPayload.method === 'POST' && tunnelPath === '/plugins/uninstall') {
+              const res = await pm2Manager.uninstallPlugin(openPayload.body?.pluginName);
+              replyTunnel(res.ok ? { success: true } : { error: res.error.message });
+            } else {
+              const listRes = await pm2Manager.listPlugins();
+              replyTunnel(listRes.ok ? listRes.value : []);
+            }
+          } else if (tunnelPath.match(/^\/processes\/[^/]+\/reveal-env$/)) {
+            const match = tunnelPath.match(/^\/processes\/([^/]+)\/reveal-env$/);
+            const target = match && match[1] ? decodeURIComponent(match[1]) : '';
+            const describeRes = await pm2Manager.describeProcess(target);
+            const key = openPayload.body?.key;
+            const envObj = describeRes.ok ? describeRes.value?.env : undefined;
+            const value =
+              envObj && typeof key === 'string' && Object.hasOwn(envObj, key)
+                ? envObj[key]
+                : undefined;
+            replyTunnel({ value });
+          } else if (tunnelPath.match(/^\/processes\/[^/]+\/env$/)) {
+            const match = tunnelPath.match(/^\/processes\/([^/]+)\/env$/);
+            const target = match && match[1] ? decodeURIComponent(match[1]) : '';
+            const describeRes = await pm2Manager.describeProcess(target);
+            const maskedEnv: Record<string, string> = {};
+            if (describeRes.ok && describeRes.value?.env) {
+              for (const k of Object.keys(describeRes.value.env)) {
+                maskedEnv[k] = '••••••••';
+              }
+            }
+            replyTunnel({ env: maskedEnv });
+          } else if (tunnelPath === '/deploy/app') {
+            if (!deployEngine) {
+              replyTunnel({ ok: false, error: { message: 'DeployEngine not configured' } });
+            } else if (!openPayload.body?.app) {
+              replyTunnel({ ok: false, error: { message: 'Missing app configuration payload' } });
+            } else {
+              const deployOpts = openPayload.body?.options || {
+                branch: openPayload.body?.branch,
+                commitHash: openPayload.body?.commitHash,
+                triggerType: openPayload.body?.triggerType,
+                triggeredByUsername: openPayload.body?.triggeredByUsername,
+              };
+              const depRes = await deployEngine.deployApp(openPayload.body.app, deployOpts);
+              replyTunnel(depRes);
+            }
+          } else if (tunnelPath === '/deploy/rollback') {
+            if (!deployEngine) {
+              replyTunnel({ ok: false, error: { message: 'DeployEngine not configured' } });
+            } else if (!openPayload.body?.app || !openPayload.body?.releaseId) {
+              replyTunnel({ ok: false, error: { message: 'Missing app or releaseId payload' } });
+            } else {
+              const rollbackRes = await deployEngine.rollbackApp(
+                openPayload.body.app,
+                openPayload.body.releaseId,
+                { triggeredByUsername: openPayload.body.triggeredByUsername },
+              );
+              replyTunnel(rollbackRes);
+            }
+          } else if (tunnelPath === '/deploy/delete') {
+            if (!deployEngine) {
+              replyTunnel({ ok: false, error: { message: 'DeployEngine not configured' } });
+            } else if (!openPayload.body?.appId) {
+              replyTunnel({ ok: false, error: { message: 'Missing appId payload' } });
+            } else {
+              const delRes = await deployEngine.deleteApp(
+                openPayload.body.appId,
+                openPayload.body.processName,
+              );
+              replyTunnel(delRes);
+            }
+          } else {
+            replyTunnel({ error: `Unsupported tunnel path: ${tunnelPath}` });
           }
           break;
         }
@@ -467,25 +559,39 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
     if (heartbeatTimer) clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(() => {
       send({
-        id: Math.random().toString(36).substring(2, 9),
+        id: crypto.randomUUID(),
         type: WSMessageType.HEARTBEAT_PING,
         payload: { timestamp: Date.now() },
         timestamp: Date.now(),
       });
     }, 15000);
+    heartbeatTimer.unref();
   };
 
   const connect = () => {
     if (isClosedExplicitly) return;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (ws) {
+      ws.removeAllListeners();
+      ws.terminate();
+      ws = null;
+    }
 
     try {
       const url = `${masterWsUrl.replace(/^http/, 'ws')}/api/v1/agent/connect`;
       logger?.info(`Attempting connection to Master WS: ${url}`);
-      ws = new WebSocket(url);
+      const currentWs = new WebSocket(url);
+      ws = currentWs;
 
-      ws.on('open', () => {
+      currentWs.on('open', () => {
+        if (ws !== currentWs) return;
         logger?.info('Connected to Master WebSocket endpoint');
         reconnectAttempts = 0;
+        sessionKey = null;
+        pendingSessionKey = null;
         onStatusChange?.('connected');
 
         // Send Handshake Init
@@ -520,7 +626,7 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
             cpuCores: os.cpus()?.length || 1,
           };
           send({
-            id: Math.random().toString(36).substring(2, 9),
+            id: crypto.randomUUID(),
             type: WSMessageType.AGENT_HANDSHAKE_INIT,
             payload: initPayload,
             timestamp: Date.now(),
@@ -528,11 +634,15 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
         }
       });
 
-      ws.on('message', (data) => {
+      currentWs.on('message', (data) => {
         handleMessage(data.toString());
       });
 
-      ws.on('close', () => {
+      currentWs.on('close', () => {
+        if (ws !== currentWs) return;
+        enrolled = false;
+        sessionKey = null;
+        pendingSessionKey = null;
         onStatusChange?.('disconnected');
         if (heartbeatTimer) {
           clearInterval(heartbeatTimer);
@@ -545,15 +655,14 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
           logger?.warn(
             `Disconnected from Master. Reconnecting in ${delay}ms (attempt ${reconnectAttempts})`,
           );
-          setTimeout(connect, delay);
+          reconnectTimer = setTimeout(connect, delay);
+          reconnectTimer.unref();
         }
       });
 
-      ws.on('error', (err) => {
+      currentWs.on('error', (err) => {
         logger?.error('Master WebSocket client error', err);
       });
-
-      startHeartbeat();
     } catch (error) {
       logger?.error('Error creating WebSocket connection to Master', error);
     }
@@ -561,6 +670,13 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
 
   const disconnect = () => {
     isClosedExplicitly = true;
+    enrolled = false;
+    sessionKey = null;
+    pendingSessionKey = null;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
@@ -572,9 +688,9 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
   };
 
   const sendMetrics = (frame: MetricFrame) => {
-    if (enrolled || isConnected()) {
+    if (enrolled && sessionKey) {
       send({
-        id: Math.random().toString(36).substring(2, 9),
+        id: crypto.randomUUID(),
         type: WSMessageType.METRICS_FRAME,
         payload: frame,
         timestamp: Date.now(),
@@ -583,8 +699,9 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
   };
 
   const sendCrashEvent = (crash: CrashEvent) => {
+    if (!enrolled || !sessionKey) return;
     send({
-      id: Math.random().toString(36).substring(2, 9),
+      id: crypto.randomUUID(),
       type: WSMessageType.PROCESS_CRASH_EVENT,
       payload: crash,
       timestamp: Date.now(),
@@ -592,8 +709,9 @@ export const createMasterWsClient = (deps: MasterWsClientDeps): MasterWsClient =
   };
 
   const sendErrorTrace = (trace: ErrorTraceItem) => {
+    if (!enrolled || !sessionKey) return;
     send({
-      id: Math.random().toString(36).substring(2, 9),
+      id: crypto.randomUUID(),
       type: WSMessageType.ERROR_TRACE_EVENT,
       payload: trace,
       timestamp: Date.now(),

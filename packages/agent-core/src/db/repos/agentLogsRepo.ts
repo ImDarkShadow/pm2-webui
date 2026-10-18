@@ -1,4 +1,4 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import {
   LogGranularity,
   LogSummaryBucket,
@@ -6,6 +6,7 @@ import {
   ok,
   err,
   createAppError,
+  withTransaction,
 } from '@pm2-webui/shared';
 
 export interface AgentLogsRepoDeps {
@@ -29,18 +30,13 @@ export interface StoredLogSummary extends LogSummaryBucket {
 
 export interface AgentLogsRepo {
   readonly insertSummary: (summary: StoredLogSummary) => Result<void>;
-  readonly insertSegment: (segment: StoredLogSegment) => Result<number>;
+  readonly insertSummariesBatch: (summaries: readonly StoredLogSummary[]) => Result<void>;
   readonly querySummaries: (
     processName: string,
     granularity: LogGranularity,
     from: number,
     to: number,
   ) => Result<readonly LogSummaryBucket[]>;
-  readonly querySegments: (
-    processName: string,
-    from: number,
-    to: number,
-  ) => Result<readonly StoredLogSegment[]>;
   readonly purgeOlderThan: (
     timestamp: number,
   ) => Result<{ summariesPurged: number; segmentsPurged: number }>;
@@ -52,11 +48,11 @@ export const createAgentLogsRepo = (deps: AgentLogsRepoDeps): AgentLogsRepo => {
   const insertSummaryStmt = db.prepare(`
     INSERT INTO log_summaries (process_name, granularity, bucket_timestamp, line_count, error_count, warn_count, sample_text)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const insertSegmentStmt = db.prepare(`
-    INSERT INTO log_segments (process_name, stream, start_timestamp, end_timestamp, line_count, byte_offset, compressed_file_path)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(process_name, granularity, bucket_timestamp) DO UPDATE SET
+      line_count = log_summaries.line_count + excluded.line_count,
+      error_count = log_summaries.error_count + excluded.error_count,
+      warn_count = log_summaries.warn_count + excluded.warn_count,
+      sample_text = COALESCE(log_summaries.sample_text, excluded.sample_text)
   `);
 
   const querySummariesStmt = db.prepare(`
@@ -65,15 +61,6 @@ export const createAgentLogsRepo = (deps: AgentLogsRepoDeps): AgentLogsRepo => {
     FROM log_summaries
     WHERE process_name = ? AND granularity = ? AND bucket_timestamp >= ? AND bucket_timestamp <= ?
     ORDER BY bucket_timestamp ASC
-  `);
-
-  const querySegmentsStmt = db.prepare(`
-    SELECT id, process_name as processName, stream, start_timestamp as startTimestamp,
-           end_timestamp as endTimestamp, line_count as lineCount, byte_offset as byteOffset,
-           compressed_file_path as compressedFilePath
-    FROM log_segments
-    WHERE process_name = ? AND end_timestamp >= ? AND start_timestamp <= ?
-    ORDER BY start_timestamp ASC
   `);
 
   const purgeSummariesStmt = db.prepare('DELETE FROM log_summaries WHERE bucket_timestamp < ?');
@@ -98,25 +85,6 @@ export const createAgentLogsRepo = (deps: AgentLogsRepoDeps): AgentLogsRepo => {
     }
   };
 
-  const insertSegment = (segment: StoredLogSegment): Result<number> => {
-    try {
-      const info = insertSegmentStmt.run(
-        segment.processName,
-        segment.stream,
-        segment.startTimestamp,
-        segment.endTimestamp,
-        segment.lineCount,
-        segment.byteOffset,
-        segment.compressedFilePath ?? null,
-      );
-      return ok(Number(info.lastInsertRowid));
-    } catch (error) {
-      return err(
-        createAppError('INTERNAL_ERROR', 'Failed to insert log segment', undefined, error),
-      );
-    }
-  };
-
   const querySummaries = (
     processName: string,
     granularity: LogGranularity,
@@ -124,26 +92,11 @@ export const createAgentLogsRepo = (deps: AgentLogsRepoDeps): AgentLogsRepo => {
     to: number,
   ): Result<readonly LogSummaryBucket[]> => {
     try {
-      const rows = querySummariesStmt.all(processName, granularity, from, to) as LogSummaryBucket[];
+      const rows = querySummariesStmt.all(processName, granularity, from, to) as unknown as LogSummaryBucket[];
       return ok(rows);
     } catch (error) {
       return err(
         createAppError('INTERNAL_ERROR', 'Failed to query log summaries', undefined, error),
-      );
-    }
-  };
-
-  const querySegments = (
-    processName: string,
-    from: number,
-    to: number,
-  ): Result<readonly StoredLogSegment[]> => {
-    try {
-      const rows = querySegmentsStmt.all(processName, from, to) as StoredLogSegment[];
-      return ok(rows);
-    } catch (error) {
-      return err(
-        createAppError('INTERNAL_ERROR', 'Failed to query log segments', undefined, error),
       );
     }
   };
@@ -155,19 +108,41 @@ export const createAgentLogsRepo = (deps: AgentLogsRepoDeps): AgentLogsRepo => {
       const summariesInfo = purgeSummariesStmt.run(timestamp);
       const segmentsInfo = purgeSegmentsStmt.run(timestamp);
       return ok({
-        summariesPurged: summariesInfo.changes,
-        segmentsPurged: segmentsInfo.changes,
+        summariesPurged: Number(summariesInfo.changes),
+        segmentsPurged: Number(segmentsInfo.changes),
       });
     } catch (error) {
       return err(createAppError('INTERNAL_ERROR', 'Failed to purge logs', undefined, error));
     }
   };
 
+  const insertSummariesBatch = (summaries: readonly StoredLogSummary[]): Result<void> => {
+    try {
+      withTransaction(db, () => {
+        for (const s of summaries) {
+          insertSummaryStmt.run(
+            s.processName,
+            s.granularity,
+            s.bucketTimestamp,
+            s.lineCount,
+            s.errorCount,
+            s.warnCount,
+            s.sampleText ?? null,
+          );
+        }
+      });
+      return ok(undefined);
+    } catch (error) {
+      return err(
+        createAppError('INTERNAL_ERROR', 'Failed to batch insert log summaries', undefined, error),
+      );
+    }
+  };
+
   return {
     insertSummary,
-    insertSegment,
+    insertSummariesBatch,
     querySummaries,
-    querySegments,
     purgeOlderThan,
   };
 };

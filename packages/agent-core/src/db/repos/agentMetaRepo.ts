@@ -1,4 +1,4 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import { Result, ok, err, createAppError, Ed25519KeyPair } from '@pm2-webui/shared';
 
 export interface AgentMetaRepoDeps {

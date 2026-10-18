@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import Database from 'better-sqlite3';
+import { DatabaseSync as Database } from 'node:sqlite';
 import { LogLine } from '@pm2-webui/shared';
 import { createAgentErrorTraceRepo } from './db/repos/agentErrorTraceRepo.js';
 import { createAgentMetricsRepo } from './db/repos/agentMetricsRepo.js';

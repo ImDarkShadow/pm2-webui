@@ -1,8 +1,8 @@
-import Database, { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Result, ok, err, createAppError } from '@pm2-webui/shared';
+import { Result, ok, err, createAppError, withTransaction } from '@pm2-webui/shared';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,6 +84,9 @@ CREATE TABLE IF NOT EXISTS crash_events (
 CREATE INDEX IF NOT EXISTS idx_log_summaries_lookup 
   ON log_summaries(process_name, granularity, bucket_timestamp);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_log_summaries_unique
+  ON log_summaries(process_name, granularity, bucket_timestamp);
+
 CREATE INDEX IF NOT EXISTS idx_metrics_hourly_ts 
   ON metrics_hourly(timestamp);
 
@@ -138,9 +141,8 @@ export const createAgentDatabase = (deps: AgentDbDeps): AgentDatabase => {
     fs.mkdirSync(dir, { recursive: true });
   }
 
-  const db = new Database(dbPath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
+  const db = new SQLiteDatabase(dbPath, { timeout: 5000 });
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
 
   const runMigrations = (): Result<number> => {
     try {
@@ -162,18 +164,29 @@ export const createAgentDatabase = (deps: AgentDbDeps): AgentDatabase => {
       // Always apply baseline 001_agent_init
       const baselineRow = getMigrationStmt.get('001_agent_init.sql');
       if (!baselineRow) {
-        db.transaction(() => {
+        withTransaction(db, () => {
           db.exec(AGENT_INIT_SQL);
           insertMigrationStmt.run('001_agent_init.sql', Date.now());
-        })();
+        });
         appliedCount++;
       } else {
-        // Ensure baseline tables exist
+        // Ensure baseline tables exist (deduplicate legacy log_summaries before creating unique index)
+        const tables = (
+          db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]
+        ).map((t) => t.name);
+        if (tables.includes('log_summaries')) {
+          db.exec(`
+            DELETE FROM log_summaries
+            WHERE id NOT IN (
+              SELECT MAX(id) FROM log_summaries GROUP BY process_name, granularity, bucket_timestamp
+            );
+          `);
+        }
         db.exec(AGENT_INIT_SQL);
       }
 
       // Safe Auto-migration for existing metrics_hourly tables from earlier versions
-      const columns = db.pragma('table_info(metrics_hourly)') as { name: string }[];
+      const columns = db.prepare('PRAGMA table_info(metrics_hourly)').all() as { name: string }[];
       if (Array.isArray(columns) && columns.length > 0) {
         const colNames = new Set(columns.map((c) => c.name));
 
@@ -204,10 +217,10 @@ export const createAgentDatabase = (deps: AgentDbDeps): AgentDatabase => {
           if (!row) {
             logger?.info?.(`Applying agent migration: ${file}`);
             const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
-            db.transaction(() => {
+            withTransaction(db, () => {
               db.exec(sql);
               insertMigrationStmt.run(file, Date.now());
-            })();
+            });
             appliedCount++;
           }
         }

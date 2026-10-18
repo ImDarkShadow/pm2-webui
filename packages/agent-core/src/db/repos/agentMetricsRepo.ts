@@ -1,5 +1,5 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
-import { Result, ok, err, createAppError, ProcessMetricSample } from '@pm2-webui/shared';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
+import { Result, ok, err, createAppError, ProcessMetricSample, withTransaction } from '@pm2-webui/shared';
 
 export interface AgentMetricsRepoDeps {
   readonly db: SQLiteDatabase;
@@ -127,8 +127,13 @@ export const createAgentMetricsRepo = (deps: AgentMetricsRepoDeps): AgentMetrics
     bucketMs?: number,
   ): Result<readonly StoredMetricRecord[]> => {
     try {
-      if (bucketMs && Number(bucketMs) > 60_000) {
-        const safeBucketMs = Math.max(60_000, Math.floor(Number(bucketMs)));
+      const rawBucket = Number(bucketMs);
+      if (bucketMs && Number.isFinite(rawBucket) && rawBucket > 60_000) {
+        const safeBucketMs = Math.max(60_000, Math.floor(rawBucket));
+        if (!Number.isSafeInteger(safeBucketMs)) {
+          return err(createAppError('VALIDATION_ERROR', 'Invalid bucketMs value'));
+        }
+        // SQLite requires matching literal expression in SELECT and GROUP BY (anonymous ? binds separately)
         const bucketQuery = db.prepare(`
           SELECT 
             (timestamp / ${safeBucketMs}) * ${safeBucketMs} as timestamp,
@@ -148,11 +153,11 @@ export const createAgentMetricsRepo = (deps: AgentMetricsRepoDeps): AgentMetrics
           GROUP BY (timestamp / ${safeBucketMs})
           ORDER BY timestamp ASC
         `);
-        const rows = bucketQuery.all(from, to) as StoredMetricRecord[];
+        const rows = bucketQuery.all(from, to) as unknown as StoredMetricRecord[];
         return ok(rows);
       }
 
-      const rows = queryRangeRawStmt.all(from, to) as StoredMetricRecord[];
+      const rows = queryRangeRawStmt.all(from, to) as unknown as StoredMetricRecord[];
       return ok(rows);
     } catch (error) {
       return err(
@@ -163,8 +168,8 @@ export const createAgentMetricsRepo = (deps: AgentMetricsRepoDeps): AgentMetrics
 
   const insertProcessMetrics = (samples: readonly ProcessMetricSample[]): Result<void> => {
     try {
-      const transaction = db.transaction((items: readonly ProcessMetricSample[]) => {
-        for (const s of items) {
+      withTransaction(db, () => {
+        for (const s of samples) {
           insertProcStmt.run(
             s.processName,
             s.timestamp,
@@ -181,7 +186,6 @@ export const createAgentMetricsRepo = (deps: AgentMetricsRepoDeps): AgentMetrics
           );
         }
       });
-      transaction(samples);
       return ok(undefined);
     } catch (error) {
       return err(
@@ -197,8 +201,12 @@ export const createAgentMetricsRepo = (deps: AgentMetricsRepoDeps): AgentMetrics
     bucketMs?: number,
   ): Result<readonly ProcessMetricSample[]> => {
     try {
-      if (bucketMs && Number(bucketMs) > 60_000) {
-        const safeBucketMs = Math.max(60_000, Math.floor(Number(bucketMs)));
+      const rawBucket = Number(bucketMs);
+      if (bucketMs && Number.isFinite(rawBucket) && rawBucket > 60_000) {
+        const safeBucketMs = Math.max(60_000, Math.floor(rawBucket));
+        if (!Number.isSafeInteger(safeBucketMs)) {
+          return err(createAppError('VALIDATION_ERROR', 'Invalid bucketMs value'));
+        }
         const bucketQuery = db.prepare(`
           SELECT 
             process_name as processName,
@@ -218,11 +226,11 @@ export const createAgentMetricsRepo = (deps: AgentMetricsRepoDeps): AgentMetrics
           GROUP BY (timestamp / ${safeBucketMs})
           ORDER BY timestamp ASC
         `);
-        const rows = bucketQuery.all(processName, from, to) as ProcessMetricSample[];
+        const rows = bucketQuery.all(processName, from, to) as unknown as ProcessMetricSample[];
         return ok(rows);
       }
 
-      const rows = queryProcRawStmt.all(processName, from, to) as ProcessMetricSample[];
+      const rows = queryProcRawStmt.all(processName, from, to) as unknown as ProcessMetricSample[];
       return ok(rows);
     } catch (error) {
       return err(
@@ -235,7 +243,7 @@ export const createAgentMetricsRepo = (deps: AgentMetricsRepoDeps): AgentMetrics
     try {
       const info = purgeStmt.run(timestamp);
       const procInfo = purgeProcStmt.run(timestamp);
-      return ok(info.changes + procInfo.changes);
+      return ok(Number(info.changes) + Number(procInfo.changes));
     } catch (error) {
       return err(
         createAppError('INTERNAL_ERROR', 'Failed to purge metric records', undefined, error),

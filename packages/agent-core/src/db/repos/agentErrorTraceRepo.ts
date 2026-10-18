@@ -1,6 +1,6 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import crypto from 'node:crypto';
-import { Result, ok, err, createAppError, ErrorTraceItem, LogLine } from '@pm2-webui/shared';
+import { Result, ok, err, createAppError, ErrorTraceItem, LogLine, SQLInputValue } from '@pm2-webui/shared';
 
 export interface AgentErrorTraceRepoDeps {
   readonly db: SQLiteDatabase;
@@ -113,7 +113,7 @@ export const createAgentErrorTraceRepo = (deps: AgentErrorTraceRepoDeps): AgentE
   const list = (filter: ListErrorTracesFilter = {}): Result<readonly ErrorTraceItem[]> => {
     try {
       const conditions: string[] = [];
-      const params: unknown[] = [];
+      const params: SQLInputValue[] = [];
 
       if (filter.processName) {
         conditions.push('process_name = ?');
@@ -170,7 +170,7 @@ export const createAgentErrorTraceRepo = (deps: AgentErrorTraceRepoDeps): AgentE
   const purgeOlderThan = (timestamp: number): Result<number> => {
     try {
       const info = purgeStmt.run(timestamp);
-      return ok(info.changes);
+      return ok(Number(info.changes));
     } catch (error) {
       return err(createAppError('INTERNAL_ERROR', 'Failed to purge error traces', undefined, error));
     }

@@ -51,8 +51,17 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
     fs.mkdirSync(appsRootPath, { recursive: true });
   }
 
+  const safeChild = (base: string, child: string): string => {
+    const resolvedBase = path.resolve(base);
+    const resolved = path.resolve(resolvedBase, child);
+    if (!child || !resolved.startsWith(resolvedBase + path.sep)) {
+      throw new Error(`Invalid path segment: ${child}`);
+    }
+    return resolved;
+  };
+
   const getAppPaths = (appId: string) => {
-    const appDir = path.join(appsRootPath, appId);
+    const appDir = safeChild(appsRootPath, appId);
     const repoDir = path.join(appDir, 'repo');
     const releasesDir = path.join(appDir, 'releases');
     const currentSymlink = path.join(appDir, 'current');
@@ -78,6 +87,32 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
     }
   };
 
+  const switchSymlinkAtomic = (
+    appDir: string,
+    currentSymlink: string,
+    targetReleaseDir: string,
+  ) => {
+    const tempSymlink = path.join(appDir, `temp_symlink_${Date.now()}_${process.pid}`);
+    try {
+      fs.symlinkSync(targetReleaseDir, tempSymlink, 'dir');
+      fs.renameSync(tempSymlink, currentSymlink);
+    } catch {
+      try {
+        fs.unlinkSync(tempSymlink);
+      } catch {
+        // ignore missing temp symlink
+      }
+      try {
+        // Remove existing or dangling symlink/file before direct link fallback
+        fs.lstatSync(currentSymlink);
+        fs.unlinkSync(currentSymlink);
+      } catch (statErr: any) {
+        if (statErr?.code !== 'ENOENT') throw statErr;
+      }
+      fs.symlinkSync(targetReleaseDir, currentSymlink, 'dir');
+    }
+  };
+
   const deployApp = async (
     app: GitAppConfig,
     options: DeployOptions = {},
@@ -93,9 +128,27 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
       options.onLog?.(msg);
     };
 
-    const { appDir, repoDir, releasesDir, currentSymlink } = getAppPaths(app.id);
-    const targetReleaseDir = path.join(releasesDir, releaseId);
     const branchToDeploy = options.branch || app.branch || 'main';
+    const failRecord = (errorMessage: string, commitInfo?: CommitInfo): Result<DeploymentRecord> =>
+      ok({
+        id: deploymentId,
+        appId: app.id,
+        appName: app.name,
+        nodeId: app.nodeId,
+        releaseId,
+        commitHash: commitInfo?.hash ?? 'unknown',
+        commitMessage: commitInfo?.message,
+        commitAuthor: commitInfo?.author,
+        branch: branchToDeploy,
+        status: 'failed',
+        triggerType: options.triggerType || 'manual',
+        triggeredByUsername: options.triggeredByUsername,
+        logs: logsAccumulator,
+        durationMs: Date.now() - startedAt,
+        startedAt,
+        finishedAt: Date.now(),
+        errorMessage,
+      });
 
     log(`🚀 Starting deployment for [${app.name}] (Release: ${releaseId})\n`);
     log(
@@ -103,6 +156,8 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
     );
 
     try {
+      const { appDir, repoDir, releasesDir, currentSymlink } = getAppPaths(app.id);
+      const targetReleaseDir = path.join(releasesDir, releaseId);
       // 1. Ensure directory structure
       fs.mkdirSync(releasesDir, { recursive: true });
 
@@ -111,23 +166,7 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
       const syncRes = await syncGitRepo(app.repoUrl, repoDir, branchToDeploy, log);
       if (!syncRes.ok) {
         log(`❌ Git sync failed: ${syncRes.error.message}\n`);
-        return ok({
-          id: deploymentId,
-          appId: app.id,
-          appName: app.name,
-          nodeId: app.nodeId,
-          releaseId,
-          commitHash: 'unknown',
-          branch: branchToDeploy,
-          status: 'failed',
-          triggerType: options.triggerType || 'manual',
-          triggeredByUsername: options.triggeredByUsername,
-          logs: logsAccumulator,
-          durationMs: Date.now() - startedAt,
-          startedAt,
-          finishedAt: Date.now(),
-          errorMessage: syncRes.error.message,
-        });
+        return failRecord(syncRes.error.message);
       }
 
       // 3. Export Release Files
@@ -136,29 +175,16 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
       const exportRes = await exportGitRelease(repoDir, targetReleaseDir, targetCommit, log);
       if (!exportRes.ok) {
         log(`❌ Git export failed: ${exportRes.error.message}\n`);
-        return ok({
-          id: deploymentId,
-          appId: app.id,
-          appName: app.name,
-          nodeId: app.nodeId,
-          releaseId,
-          commitHash: 'unknown',
-          branch: branchToDeploy,
-          status: 'failed',
-          triggerType: options.triggerType || 'manual',
-          triggeredByUsername: options.triggeredByUsername,
-          logs: logsAccumulator,
-          durationMs: Date.now() - startedAt,
-          startedAt,
-          finishedAt: Date.now(),
-          errorMessage: exportRes.error.message,
-        });
+        return failRecord(exportRes.error.message);
       }
 
       const commitInfo: CommitInfo = exportRes.value;
       log(
         `📝 Commit: ${commitInfo.shortHash} - "${commitInfo.message}" (by ${commitInfo.author})\n`,
       );
+
+      // Validate startScript stays within the release directory
+      safeChild(targetReleaseDir, app.startScript);
 
       // 4. Install Dependencies
       const installCmd =
@@ -177,25 +203,7 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
         );
         if (!installRes.ok) {
           log(`❌ Dependencies installation failed.\n`);
-          return ok({
-            id: deploymentId,
-            appId: app.id,
-            appName: app.name,
-            nodeId: app.nodeId,
-            releaseId,
-            commitHash: commitInfo.hash,
-            commitMessage: commitInfo.message,
-            commitAuthor: commitInfo.author,
-            branch: branchToDeploy,
-            status: 'failed',
-            triggerType: options.triggerType || 'manual',
-            triggeredByUsername: options.triggeredByUsername,
-            logs: logsAccumulator,
-            durationMs: Date.now() - startedAt,
-            startedAt,
-            finishedAt: Date.now(),
-            errorMessage: 'Dependency installation failed',
-          });
+          return failRecord('Dependency installation failed', commitInfo);
         }
       }
 
@@ -211,43 +219,17 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
         );
         if (!buildRes.ok) {
           log(`❌ Build step failed.\n`);
-          return ok({
-            id: deploymentId,
-            appId: app.id,
-            appName: app.name,
-            nodeId: app.nodeId,
-            releaseId,
-            commitHash: commitInfo.hash,
-            commitMessage: commitInfo.message,
-            commitAuthor: commitInfo.author,
-            branch: branchToDeploy,
-            status: 'failed',
-            triggerType: options.triggerType || 'manual',
-            triggeredByUsername: options.triggeredByUsername,
-            logs: logsAccumulator,
-            durationMs: Date.now() - startedAt,
-            startedAt,
-            finishedAt: Date.now(),
-            errorMessage: 'Build command failed',
-          });
+          return failRecord('Build command failed', commitInfo);
         }
       }
 
       // 6. Atomic Symlink Switch
       log(`\n🔗 [Step 5/5] Atomically switching active release symlink...\n`);
-      const tempSymlink = path.join(appDir, `temp_symlink_${Date.now()}`);
-      try {
-        fs.symlinkSync(targetReleaseDir, tempSymlink, 'dir');
-        fs.renameSync(tempSymlink, currentSymlink);
-      } catch {
-        // Fallback for direct link
-        if (fs.existsSync(currentSymlink)) fs.unlinkSync(currentSymlink);
-        fs.symlinkSync(targetReleaseDir, currentSymlink, 'dir');
-      }
+      switchSymlinkAtomic(appDir, currentSymlink, targetReleaseDir);
 
       // 7. PM2 Start / Reload
       log(`⚡ Reloading PM2 process [${app.name}] with zero-downtime...\n`);
-      const scriptFullPath = path.join(currentSymlink, app.startScript);
+      const scriptFullPath = safeChild(currentSymlink, app.startScript);
 
       const runningProcsRes = await pm2Manager.listProcesses();
       const existing = runningProcsRes.ok
@@ -259,39 +241,28 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
         const reloadRes = await pm2Manager.executeAction({ action: 'reload', target: app.name });
         if (!reloadRes.ok) {
           log(`⚠️ PM2 reload returned notice, attempting restart...\n`);
-          await pm2Manager.executeAction({ action: 'restart', target: app.name });
+          const restartRes = await pm2Manager.executeAction({
+            action: 'restart',
+            target: app.name,
+          });
+          if (!restartRes.ok) {
+            log(`❌ PM2 restart failed: ${restartRes.error.message}\n`);
+            return failRecord(restartRes.error.message, commitInfo);
+          }
         }
       } else {
-        // Fresh start
-        const startRes = await pm2Manager.executeAction({
-          action: 'start',
-          target: scriptFullPath,
-          options: {
-            instances: app.instances || 1,
-            env: app.env,
-          },
+        // Fresh start via internal deploy-only PM2 helper
+        const startRes = await pm2Manager.startDeployedApp({
+          name: app.name,
+          script: scriptFullPath,
+          cwd: currentSymlink,
+          execMode: app.execMode,
+          instances: app.instances || 1,
+          env: app.env,
         });
         if (!startRes.ok) {
           log(`❌ PM2 start failed: ${startRes.error.message}\n`);
-          return ok({
-            id: deploymentId,
-            appId: app.id,
-            appName: app.name,
-            nodeId: app.nodeId,
-            releaseId,
-            commitHash: commitInfo.hash,
-            commitMessage: commitInfo.message,
-            commitAuthor: commitInfo.author,
-            branch: branchToDeploy,
-            status: 'failed',
-            triggerType: options.triggerType || 'manual',
-            triggeredByUsername: options.triggeredByUsername,
-            logs: logsAccumulator,
-            durationMs: Date.now() - startedAt,
-            startedAt,
-            finishedAt: Date.now(),
-            errorMessage: startRes.error.message,
-          });
+          return failRecord(startRes.error.message, commitInfo);
         }
       }
 
@@ -324,23 +295,7 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
       });
     } catch (error: any) {
       log(`\n💥 Fatal deployment error: ${error?.message || error}\n`);
-      return ok({
-        id: deploymentId,
-        appId: app.id,
-        appName: app.name,
-        nodeId: app.nodeId,
-        releaseId,
-        commitHash: 'unknown',
-        branch: branchToDeploy,
-        status: 'failed',
-        triggerType: options.triggerType || 'manual',
-        triggeredByUsername: options.triggeredByUsername,
-        logs: logsAccumulator,
-        durationMs: Date.now() - startedAt,
-        startedAt,
-        finishedAt: Date.now(),
-        errorMessage: error?.message || 'Unexpected deployment error',
-      });
+      return failRecord(error?.message || 'Unexpected deployment error');
     }
   };
 
@@ -358,27 +313,30 @@ export const createDeployEngine = (deps: DeployEngineDeps): DeployEngine => {
       options.onLog?.(msg);
     };
 
-    const { releasesDir, currentSymlink } = getAppPaths(app.id);
-    const targetReleaseDir = path.join(releasesDir, targetReleaseId);
-
-    log(`⏪ Initiating 1-Click Rollback for [${app.name}] -> Release [${targetReleaseId}]\n`);
-
-    if (!fs.existsSync(targetReleaseDir)) {
-      log(`❌ Target release directory not found: ${targetReleaseId}\n`);
-      return err(
-        createAppError('NOT_FOUND', `Target release ${targetReleaseId} does not exist on disk`),
-      );
-    }
-
     try {
-      // 1. Switch Symlink
-      log(`🔗 Switching active symlink to [${targetReleaseId}]...\n`);
-      if (fs.existsSync(currentSymlink)) fs.unlinkSync(currentSymlink);
-      fs.symlinkSync(targetReleaseDir, currentSymlink, 'dir');
+      const { appDir, releasesDir, currentSymlink } = getAppPaths(app.id);
+      const targetReleaseDir = safeChild(releasesDir, targetReleaseId);
 
-      // 2. Reload PM2
+      log(`⏪ Initiating 1-Click Rollback for [${app.name}] -> Release [${targetReleaseId}]\n`);
+
+      if (!fs.existsSync(targetReleaseDir)) {
+        log(`❌ Target release directory not found: ${targetReleaseId}\n`);
+        return err(
+          createAppError('NOT_FOUND', `Target release ${targetReleaseId} does not exist on disk`),
+        );
+      }
+
+      // 1. Atomic Symlink Switch
+      log(`🔗 Switching active symlink to [${targetReleaseId}]...\n`);
+      switchSymlinkAtomic(appDir, currentSymlink, targetReleaseDir);
+
+      // 2. Restart PM2
       log(`⚡ Reloading PM2 process [${app.name}]...\n`);
-      await pm2Manager.executeAction({ action: 'restart', target: app.name });
+      const restartRes = await pm2Manager.executeAction({ action: 'restart', target: app.name });
+      if (!restartRes.ok) {
+        log(`❌ PM2 restart failed during rollback: ${restartRes.error.message}\n`);
+        return err(restartRes.error);
+      }
 
       const finishedAt = Date.now();
       const durationMs = finishedAt - startedAt;

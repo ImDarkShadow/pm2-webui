@@ -19,6 +19,7 @@ describe('DeployEngine', () => {
     mockPm2 = {
       listProcesses: async () => ({ ok: true, value: [] }),
       executeAction: async () => ({ ok: true, value: undefined }),
+      startDeployedApp: async () => ({ ok: true, value: undefined }),
       describeProcess: async () => ({ ok: true, value: null }),
       scaleProcess: async () => ({ ok: true, value: undefined }),
       triggerAction: async () => ({ ok: true, value: undefined }),
@@ -80,6 +81,10 @@ describe('DeployEngine', () => {
     expect(fs.existsSync(currentSymlink)).toBe(true);
     const linkTarget = fs.readlinkSync(currentSymlink);
     expect(linkTarget).toBe(rel1);
+
+    // Reject path traversal in releaseId
+    const traversalRes = await engine.rollbackApp(appConfig, '../../escape');
+    expect(traversalRes.ok).toBe(false);
   });
 
   it('retrieves commit history and executes git rollback on local repository', async () => {
@@ -129,5 +134,52 @@ describe('DeployEngine', () => {
     // Verify injection protection
     const injectionRes = await executeProcessGitRollback(gitDir, 'invalid-hash; rm -rf /');
     expect(injectionRes.ok).toBe(false);
+  });
+
+  it('deploys a fresh app via startDeployedApp and rejects startScript traversal', async () => {
+    const { execSync } = await import('node:child_process');
+    const sourceRepo = path.join(tmpDir, 'source-repo');
+    fs.mkdirSync(sourceRepo, { recursive: true });
+    execSync('git init -b main', { cwd: sourceRepo });
+    execSync('git config user.name "Tester"', { cwd: sourceRepo });
+    execSync('git config user.email "test@example.com"', { cwd: sourceRepo });
+    fs.writeFileSync(path.join(sourceRepo, 'index.js'), 'console.log("ok");');
+    execSync('git add . && git commit -m "Initial"', { cwd: sourceRepo });
+
+    const startCalls: any[] = [];
+    mockPm2.startDeployedApp = async (opts: any) => {
+      startCalls.push(opts);
+      return { ok: true, value: undefined };
+    };
+
+    const engine = createDeployEngine({
+      appsRootPath: path.join(tmpDir, 'apps'),
+      pm2Manager: mockPm2,
+    });
+
+    const appConfig: GitAppConfig = {
+      id: 'app-fresh',
+      name: 'fresh-app',
+      nodeId: 'node-1',
+      repoUrl: sourceRepo,
+      branch: 'main',
+      startScript: 'index.js',
+      autoDeploy: false,
+      webhookSecret: 'secret',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    const deployRes = await engine.deployApp(appConfig);
+    expect(deployRes.ok).toBe(true);
+    expect(deployRes.ok && deployRes.value.status).toBe('success');
+    expect(startCalls.length).toBe(1);
+    expect(startCalls[0].name).toBe('fresh-app');
+    expect(startCalls[0].script.endsWith(path.join('current', 'index.js'))).toBe(true);
+
+    // Reject path traversal in startScript
+    const badRes = await engine.deployApp({ ...appConfig, startScript: '../../etc/passwd' });
+    expect(badRes.ok).toBe(true);
+    expect(badRes.ok && badRes.value.status).toBe('failed');
   });
 });

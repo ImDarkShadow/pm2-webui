@@ -80,6 +80,14 @@ describe('PM2 Telemetry Normalization & Security Ingestion', () => {
     // Valid instances: within 1..maxCores
     const resValid = await manager.scaleProcess('api-service', 1);
     expect(resValid.ok).toBe(true);
+
+    // executeAction({ action: 'scale' }) must not deadlock the serial queue
+    const resExecScale = await manager.executeAction({
+      action: 'scale',
+      target: 'api-service',
+      options: { instances: 1 },
+    });
+    expect(resExecScale.ok).toBe(true);
   });
 
   it('rejects custom action triggers for unadvertised action names', async () => {

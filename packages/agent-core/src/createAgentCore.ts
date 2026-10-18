@@ -1,6 +1,6 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { Result, ok, generateEd25519KeyPair, CrashEvent, ErrorTraceItem } from '@pm2-webui/shared';
+import { Result, ok, generateEd25519KeyPair, CrashEvent, ErrorTraceItem, MetricFrame } from '@pm2-webui/shared';
 import { loadAgentConfig, AgentConfig } from './config/index.js';
 import {
   createAgentDatabase,
@@ -17,17 +17,17 @@ import {
 import { createPm2Manager, Pm2Manager } from './pm2/index.js';
 import { createPm2Listener } from './pm2/listener.js';
 import { createLogEngine, LogEngine } from './logging/index.js';
-import { createErrorTraceExtractor, ErrorTraceExtractor } from './logging/errorTraceExtractor.js';
+import { createErrorTraceExtractor } from './logging/errorTraceExtractor.js';
 import { createMetricsCollector, MetricsCollector } from './metrics/index.js';
 import { createDeployEngine, DeployEngine } from './deploy/index.js';
 import { createMasterWsClient, MasterWsClient } from './transport/masterWsClient.js';
-import { createAgentWsServer, AgentWsServer } from './transport/agentWsServer.js';
 
 export interface AgentCoreDeps {
   readonly config?: Partial<AgentConfig>;
   readonly httpServer?: http.Server;
   readonly onProcessCrash?: (crash: CrashEvent) => void;
   readonly onErrorTrace?: (trace: ErrorTraceItem) => void;
+  readonly onMetricFrame?: (frame: MetricFrame) => void;
   readonly logger?: {
     readonly info: (msg: string, ...args: unknown[]) => void;
     readonly warn: (msg: string, ...args: unknown[]) => void;
@@ -51,14 +51,10 @@ export interface AgentCore {
 
 export const createAgentCore = (deps: AgentCoreDeps = {}): AgentCore => {
   const config = loadAgentConfig(deps.config);
-  const { logger, httpServer } = deps;
+  const { logger } = deps;
 
-  // 1. Initialize SQLite Database
+  // 1. Initialize SQLite Database (migrations run automatically inside createAgentDatabase)
   const agentDb = createAgentDatabase({ dbPath: config.dbPath, logger });
-  const migrationRes = agentDb.runMigrations();
-  if (!migrationRes.ok) {
-    logger?.error('Failed to run Agent migrations', migrationRes.error);
-  }
 
   // 2. Repositories
   const agentMetaRepo = createAgentMetaRepo({ db: agentDb.db });
@@ -95,16 +91,6 @@ export const createAgentCore = (deps: AgentCoreDeps = {}): AgentCore => {
     logger,
   });
 
-  let wsServer: AgentWsServer | null = null;
-  if (httpServer) {
-    wsServer = createAgentWsServer({
-      server: httpServer,
-      agentMetaRepo,
-      agentId,
-      logger,
-    });
-  }
-
   let masterWsClient: MasterWsClient | null = null;
 
   const errorTraceExtractor = createErrorTraceExtractor({
@@ -122,7 +108,6 @@ export const createAgentCore = (deps: AgentCoreDeps = {}): AgentCore => {
       errorTraceExtractor.processLogLine(line, () =>
         pm2Listener.getRecentLogsForProcess(line.processName, 10),
       );
-      wsServer?.broadcastLogLine(line);
     },
     onProcessCrash: (crash) => {
       logger?.warn(`PM2 Process crash detected: ${crash.processName} (PM_ID: ${crash.pmId})`);
@@ -133,28 +118,37 @@ export const createAgentCore = (deps: AgentCoreDeps = {}): AgentCore => {
     logger,
   });
 
-  // 5. Metrics Collector
+  // 5. Deploy Engine
+  const deployEngine = createDeployEngine({
+    appsRootPath: config.appsDir,
+    pm2Manager,
+    logger,
+  });
+
+  // 6. Metrics Collector
   const metricsCollector = createMetricsCollector({
     metricsRepo,
     pm2Manager,
     intervalMs: config.metricsIntervalMs,
     onMetricFrame: (frame) => {
       masterWsClient?.sendMetrics(frame);
-      wsServer?.broadcastMetrics(frame);
+      deps.onMetricFrame?.(frame);
     },
     logger,
   });
 
-  // 6. Master WS Client
+  // 7. Master WS Client
   if (config.masterWsUrl) {
     masterWsClient = createMasterWsClient({
       masterWsUrl: config.masterWsUrl,
+      masterPublicKey: config.masterPublicKey,
       agentId,
       hostname: config.hostname,
       port: config.port,
       joinToken: config.joinToken,
       agentMetaRepo,
       pm2Manager,
+      deployEngine,
       logEngine,
       metricsCollector,
       metricsRepo,
@@ -164,11 +158,12 @@ export const createAgentCore = (deps: AgentCoreDeps = {}): AgentCore => {
     });
   }
 
-  // 7. Retention Cleaner
+  // 8. Retention Cleaner
   const retentionCleaner = createRetentionCleaner({
     metricsRepo,
     logsRepo,
     crashRepo,
+    errorTraceRepo,
     logRetentionDays: config.logRetentionDays,
     metricsRetentionDays: config.metricsRetentionDays,
     logger,
@@ -217,15 +212,8 @@ export const createAgentCore = (deps: AgentCoreDeps = {}): AgentCore => {
     logEngine.stop();
     pm2Listener.stop();
     pm2Manager.disconnect();
-    wsServer?.close();
     agentDb.close();
   };
-
-  const deployEngine = createDeployEngine({
-    appsRootPath: config.appsDir,
-    pm2Manager,
-    logger,
-  });
 
   return {
     agentId,

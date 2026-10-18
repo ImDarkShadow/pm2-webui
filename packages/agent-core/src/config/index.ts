@@ -6,6 +6,7 @@ export interface AgentConfig {
   readonly hostname: string;
   readonly port: number;
   readonly masterWsUrl?: string;
+  readonly masterPublicKey?: string;
   readonly joinToken?: string;
   readonly dbPath: string;
   readonly logDir: string;
@@ -24,6 +25,7 @@ export const loadAgentConfig = (overrides: Partial<AgentConfig> = {}): AgentConf
     hostname: process.env.AGENT_HOSTNAME || overrides.hostname || os.hostname(),
     port: Number(process.env.AGENT_PORT || overrides.port || 4321),
     masterWsUrl: process.env.MASTER_WS_URL || overrides.masterWsUrl,
+    masterPublicKey: process.env.MASTER_PUBLIC_KEY || overrides.masterPublicKey,
     joinToken:
       process.env.JOIN_TOKEN ||
       process.env.CLUSTER_JOIN_TOKEN ||
@@ -33,7 +35,7 @@ export const loadAgentConfig = (overrides: Partial<AgentConfig> = {}): AgentConf
     logDir: overrides.logDir || path.join(defaultDataDir, 'logs'),
     appsDir: overrides.appsDir || path.join(defaultDataDir, 'apps'),
     metricsIntervalMs: Number(
-      process.env.METRICS_INTERVAL_MS || overrides.metricsIntervalMs || 3000,
+      process.env.METRICS_INTERVAL_MS || overrides.metricsIntervalMs || 5000,
     ),
     logRetentionDays: Number(process.env.LOG_RETENTION_DAYS || overrides.logRetentionDays || 7),
     metricsRetentionDays: Number(

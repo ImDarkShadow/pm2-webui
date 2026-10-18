@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import { Result, ok, err, createAppError, ProcessGitInfo } from '@pm2-webui/shared';
-import { runShellCommand, CommitInfo } from '../deploy/git.js';
-import { extractProcessGitInfo } from './gitInfo.js';
+import { runGitCommand, CommitInfo } from '../deploy/git.js';
+import { refreshProcessGitInfo } from './gitInfo.js';
 
 export const getProcessCommitHistory = async (
   cwd: string,
@@ -13,8 +13,8 @@ export const getProcessCommitHistory = async (
     }
 
     const safeLimit = Math.min(Math.max(1, limit), 50);
-    const command = `git log -n ${safeLimit} --format="%H%n%h%n%an%n%B%n%ct%n---GIT_COMMIT_SPLIT---"`;
-    const res = await runShellCommand(command, cwd, { GIT_TERMINAL_PROMPT: '0' }, 15000);
+    const args = ['log', '-n', String(safeLimit), '--format=%H%n%h%n%an%n%B%n%ct%n---GIT_COMMIT_SPLIT---'];
+    const res = await runGitCommand(args, cwd, {}, 15000);
 
     if (!res.ok) {
       return err(res.error);
@@ -66,14 +66,14 @@ export const executeProcessGitPull = async (
       return err(createAppError('NOT_FOUND', `Process working directory not found: ${cwd}`));
     }
 
-    const cmd = rebase ? 'git pull --rebase' : 'git pull';
-    const res = await runShellCommand(cmd, cwd, { GIT_TERMINAL_PROMPT: '0' }, 60000);
+    const args = rebase ? ['pull', '--rebase'] : ['pull'];
+    const res = await runGitCommand(args, cwd, {}, 60000);
 
     if (!res.ok) {
       return err(res.error);
     }
 
-    const newCommit = extractProcessGitInfo(cwd);
+    const newCommit = await refreshProcessGitInfo(cwd);
     return ok({
       stdout: res.value.stdout || res.value.stderr || 'Pull completed successfully',
       newCommit,
@@ -101,14 +101,14 @@ export const executeProcessGitRollback = async (
       );
     }
 
-    const cmd = `git reset --hard ${trimmedHash}`;
-    const res = await runShellCommand(cmd, cwd, { GIT_TERMINAL_PROMPT: '0' }, 30000);
+    const args = ['reset', '--hard', trimmedHash];
+    const res = await runGitCommand(args, cwd, {}, 30000);
 
     if (!res.ok) {
       return err(res.error);
     }
 
-    const newCommit = extractProcessGitInfo(cwd);
+    const newCommit = await refreshProcessGitInfo(cwd);
     return ok({
       stdout: res.value.stdout || `HEAD reset to ${trimmedHash}`,
       newCommit,

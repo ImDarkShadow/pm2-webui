@@ -2,11 +2,13 @@ import { Result, ok } from '@pm2-webui/shared';
 import { AgentMetricsRepo } from './repos/agentMetricsRepo.js';
 import { AgentLogsRepo } from './repos/agentLogsRepo.js';
 import { AgentCrashRepo } from './repos/agentCrashRepo.js';
+import { AgentErrorTraceRepo } from './repos/agentErrorTraceRepo.js';
 
 export interface RetentionCleanerDeps {
   readonly metricsRepo: AgentMetricsRepo;
   readonly logsRepo: AgentLogsRepo;
   readonly crashRepo: AgentCrashRepo;
+  readonly errorTraceRepo?: AgentErrorTraceRepo;
   readonly logRetentionDays?: number;
   readonly metricsRetentionDays?: number;
   readonly logger?: {
@@ -30,6 +32,7 @@ export const createRetentionCleaner = (deps: RetentionCleanerDeps): RetentionCle
     metricsRepo,
     logsRepo,
     crashRepo,
+    errorTraceRepo,
     logRetentionDays = 7,
     metricsRetentionDays = 30,
     logger,
@@ -48,6 +51,7 @@ export const createRetentionCleaner = (deps: RetentionCleanerDeps): RetentionCle
     const metricsRes = metricsRepo.purgeOlderThan(metricsCutoff);
     const logsRes = logsRepo.purgeOlderThan(logsCutoff);
     const crashRes = crashRepo.purgeOlderThan(logsCutoff);
+    errorTraceRepo?.purgeOlderThan(metricsCutoff);
 
     const metricsPurged = metricsRes.ok ? metricsRes.value : 0;
     const logSummariesPurged = logsRes.ok ? logsRes.value.summariesPurged : 0;
@@ -70,6 +74,7 @@ export const createRetentionCleaner = (deps: RetentionCleanerDeps): RetentionCle
     const timer = setInterval(() => {
       runCleanup();
     }, intervalMs);
+    timer.unref();
 
     return () => clearInterval(timer);
   };

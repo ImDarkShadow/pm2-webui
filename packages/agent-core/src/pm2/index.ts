@@ -1,4 +1,5 @@
 import pm2 from 'pm2';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import {
@@ -31,7 +32,10 @@ export interface QueueTask<T> {
 export interface Pm2Manager {
   readonly connect: () => Promise<Result<void>>;
   readonly disconnect: () => void;
-  readonly listProcesses: (priority?: QueuePriority) => Promise<Result<readonly ProcessInfo[]>>;
+  readonly listProcesses: (
+    priority?: QueuePriority,
+    options?: { readonly includeGit?: boolean },
+  ) => Promise<Result<readonly ProcessInfo[]>>;
   readonly describeProcess: (
     target: string | number,
     priority?: QueuePriority,
@@ -40,6 +44,14 @@ export interface Pm2Manager {
     req: ProcessActionRequest,
     priority?: QueuePriority,
   ) => Promise<Result<void>>;
+  readonly startDeployedApp: (options: {
+    readonly name: string;
+    readonly script: string;
+    readonly cwd: string;
+    readonly execMode?: 'fork_mode' | 'cluster_mode';
+    readonly instances?: number;
+    readonly env?: Record<string, string>;
+  }) => Promise<Result<void>>;
   readonly batchExecuteActions: (
     action: ProcessAction,
     targets: readonly (string | number)[],
@@ -83,6 +95,7 @@ export interface Pm2QueueDeps {
 
 // Prototype pollution key blacklist
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const HOST_CPU_CORES = Math.max(os.cpus()?.length || 1, 1);
 
 const parseNumericProbe = (val: unknown): number | undefined => {
   if (typeof val === 'number') {
@@ -98,7 +111,11 @@ const parseNumericProbe = (val: unknown): number | undefined => {
   return undefined;
 };
 
-export const normalizePm2Process = (raw: any): ProcessInfo => {
+export const normalizePm2Process = (
+  raw: any,
+  options: { readonly includeEnv?: boolean; readonly includeGit?: boolean } = {},
+): ProcessInfo => {
+  const { includeEnv = false, includeGit = true } = options;
   const pm2Env = raw?.pm2_env || {};
   const monit = raw?.monit || { memory: 0, cpu: 0 };
 
@@ -206,7 +223,7 @@ export const normalizePm2Process = (raw: any): ProcessInfo => {
 
   const cwd =
     pm2Env.pm_cwd || (pm2Env.pm_exec_path ? path.dirname(pm2Env.pm_exec_path) : undefined);
-  const git = extractProcessGitInfo(cwd);
+  const git = includeGit ? extractProcessGitInfo(cwd) : undefined;
 
   return {
     name: raw?.name || pm2Env.name || `proc-${pm2Env.pm_id ?? 0}`,
@@ -225,7 +242,8 @@ export const normalizePm2Process = (raw: any): ProcessInfo => {
     execMode: pm2Env.exec_mode === 'cluster_mode' ? 'cluster_mode' : 'fork_mode',
     scriptPath: pm2Env.pm_exec_path,
     cwd,
-    env: pm2Env.env ? (pm2Env.env as Record<string, string>) : undefined,
+    namespace: typeof pm2Env.namespace === 'string' ? pm2Env.namespace : undefined,
+    env: includeEnv && pm2Env.env ? (pm2Env.env as Record<string, string>) : undefined,
     nodeVersion: pm2Env.node_version,
     createdAt: pm2Env.created_at,
     rps,
@@ -239,7 +257,7 @@ export const normalizePm2Process = (raw: any): ProcessInfo => {
     availableActions: availableActions.length > 0 ? availableActions : undefined,
     customProbes: Object.keys(customProbes).length > 0 ? customProbes : undefined,
     git,
-    cpuCores: os.cpus()?.length || 1,
+    cpuCores: HOST_CPU_CORES,
   };
 };
 
@@ -340,7 +358,7 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
   ): Promise<Result<T>> => {
     return new Promise((resolve) => {
       const task: QueueTask<T> = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: crypto.randomUUID(),
         priority,
         actionName,
         execute,
@@ -356,6 +374,7 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
 
   const listProcesses = async (
     priority: QueuePriority = 'normal',
+    options?: { readonly includeGit?: boolean },
   ): Promise<Result<readonly ProcessInfo[]>> => {
     const conn = await connect();
     if (!conn.ok) return conn;
@@ -368,7 +387,9 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
             if (error) {
               reject(error);
             } else {
-              const processes = (list || []).map(normalizePm2Process);
+              const processes = (list || []).map((p) =>
+                normalizePm2Process(p, { includeEnv: false, includeGit: options?.includeGit ?? true }),
+              );
               resolve(processes);
             }
           });
@@ -394,7 +415,7 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
             } else if (!list || list.length === 0) {
               resolve(null);
             } else {
-              resolve(normalizePm2Process(list[0]));
+              resolve(normalizePm2Process(list[0], { includeEnv: true, includeGit: true }));
             }
           });
         }),
@@ -406,6 +427,10 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
     req: ProcessActionRequest,
     priority: QueuePriority = 'high',
   ): Promise<Result<void>> => {
+    if (req.action === 'scale') {
+      return scaleProcess(req.target, req.options?.instances ?? 1, priority);
+    }
+
     const conn = await connect();
     if (!conn.ok) return conn;
 
@@ -421,9 +446,28 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
           };
 
           switch (action) {
-            case 'start':
-              (pm2Instance as any).start(target, callback);
+            case 'start': {
+              if (typeof target === 'number') {
+                (pm2Instance as any).start(target, callback);
+                break;
+              }
+              pm2Instance.list((err, list) => {
+                if (err) return callback(err);
+                const procList = list || [];
+                const exists = procList.some(
+                  (p) => p.name === target || String(p.pm_id) === target,
+                );
+                if (!exists) {
+                  return callback(
+                    new Error(
+                      `Process "${target}" not found. Starting unmanaged arbitrary script paths is forbidden.`,
+                    ),
+                  );
+                }
+                (pm2Instance as any).start(target, callback);
+              });
               break;
+            }
             case 'stop':
               pm2Instance.stop(target, callback);
               break;
@@ -436,18 +480,48 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
             case 'delete':
               pm2Instance.delete(target, callback);
               break;
-            case 'scale': {
-              const instances = req.options?.instances ?? 1;
-              scaleProcess(target, instances, priority)
-                .then((res) => (res.ok ? resolve() : reject(new Error(res.error.message))))
-                .catch(reject);
-              return;
-            }
             default:
               reject(new Error(`Unsupported action: ${action}`));
           }
         }),
       priority,
+    );
+  };
+
+  const startDeployedApp = async (options: {
+    readonly name: string;
+    readonly script: string;
+    readonly cwd: string;
+    readonly execMode?: 'fork_mode' | 'cluster_mode';
+    readonly instances?: number;
+    readonly env?: Record<string, string>;
+  }): Promise<Result<void>> => {
+    const conn = await connect();
+    if (!conn.ok) return conn;
+
+    const instances = Math.min(Math.max(1, options.instances ?? 1), HOST_CPU_CORES);
+    const execMode = options.execMode === 'cluster_mode' ? 'cluster' : 'fork';
+
+    return enqueue(
+      `startDeployedApp:${options.name}`,
+      () =>
+        new Promise<void>((resolve, reject) => {
+          (pm2Instance as any).start(
+            {
+              name: options.name,
+              script: options.script,
+              cwd: options.cwd,
+              exec_mode: execMode,
+              instances,
+              env: options.env,
+            },
+            (error: Error | null) => {
+              if (error) reject(error);
+              else resolve();
+            },
+          );
+        }),
+      'high',
     );
   };
 
@@ -481,7 +555,7 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
     priority: QueuePriority = 'high',
   ): Promise<Result<void>> => {
     // Enforce strict bounding to available host CPU cores
-    const maxCores = Math.max(os.cpus()?.length || 1, 1);
+    const maxCores = HOST_CPU_CORES;
     if (!Number.isInteger(instances) || instances < 1 || instances > maxCores) {
       return err(
         createAppError(
@@ -578,9 +652,7 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
 
     const pluginInfos: InstalledPluginInfo[] = ALLOWED_PM2_PLUGINS.map((pluginName) => {
       const shortName = pluginName.replace('pm2-', '');
-      const found = installed.find(
-        (p) => p.name === pluginName || p.name === shortName || p.name.includes(shortName),
-      );
+      const found = installed.find((p) => p.name === pluginName || p.name === shortName);
       let status: 'online' | 'stopped' | 'errored' | 'uninstalled' = 'uninstalled';
       if (found) {
         if (found.status === 'online') status = 'online';
@@ -665,8 +737,11 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
           if (typeof (pm2Instance as any).uninstall === 'function') {
             (pm2Instance as any).uninstall(pluginName, (error: Error | null) => {
               if (error) {
-                // If module uninstall had error, fallback to delete
-                (pm2Instance as any).delete(pluginName, () => resolve());
+                // If module uninstall had error, fallback to delete and surface any failure
+                pm2Instance.delete(pluginName, (delErr: Error | null) => {
+                  if (delErr) reject(error);
+                  else resolve();
+                });
               } else {
                 resolve();
               }
@@ -704,6 +779,7 @@ export const createPm2Manager = (deps: Pm2QueueDeps = {}): Pm2Manager => {
     listProcesses,
     describeProcess,
     executeAction,
+    startDeployedApp,
     batchExecuteActions,
     scaleProcess,
     triggerAction,

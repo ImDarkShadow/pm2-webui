@@ -42,6 +42,7 @@ export interface MetricsCollectorDeps {
 
 export interface MetricsCollector {
   readonly collectCurrentMetrics: () => Promise<Result<MetricFrame>>;
+  readonly getLatestFrame: () => MetricFrame | null;
   readonly getRecentSamples: () => readonly RecentMetricSample[];
   readonly getRecentProcessSamples: (processName: string) => readonly ProcessMetricSample[];
   readonly start: () => void;
@@ -50,11 +51,12 @@ export interface MetricsCollector {
 }
 
 export const createMetricsCollector = (deps: MetricsCollectorDeps): MetricsCollector => {
-  const { metricsRepo, pm2Manager, intervalMs = 3000, onMetricFrame, logger } = deps;
+  const { metricsRepo, pm2Manager, intervalMs = 5000, onMetricFrame, logger } = deps;
 
   let timer: NodeJS.Timeout | null = null;
   let running = false;
   let lastHourlySave = 0;
+  let latestFrame: MetricFrame | null = null;
 
   // In-memory rolling buffer of high-resolution metric samples (last 120 samples = 6 mins)
   const recentSamples: RecentMetricSample[] = [];
@@ -138,7 +140,7 @@ export const createMetricsCollector = (deps: MetricsCollectorDeps): MetricsColle
         for (let i = 2; i < lines.length; i++) {
           const line = lines[i]?.trim();
           if (!line || line.startsWith('lo:')) continue;
-          const parts = line.split(/\s+/);
+          const parts = line.split(/[:\s]+/);
           const rx = Number(parts[1]);
           const tx = Number(parts[9]);
           if (!isNaN(rx)) totalRx += rx;
@@ -226,7 +228,7 @@ export const createMetricsCollector = (deps: MetricsCollectorDeps): MetricsColle
 
   const collectCurrentMetrics = async (): Promise<Result<MetricFrame>> => {
     try {
-      const procRes = await pm2Manager.listProcesses('low');
+      const procRes = await pm2Manager.listProcesses('low', { includeGit: false });
       const processes: readonly ProcessInfo[] = procRes.ok ? procRes.value : [];
       const hostMetrics = await collectHostMetrics(processes);
 
@@ -235,6 +237,7 @@ export const createMetricsCollector = (deps: MetricsCollectorDeps): MetricsColle
         host: hostMetrics,
         processes,
       };
+      latestFrame = frame;
 
       const sample: RecentMetricSample = {
         timestamp: hostMetrics.timestamp,
@@ -280,6 +283,13 @@ export const createMetricsCollector = (deps: MetricsCollectorDeps): MetricsColle
         });
         if (list.length > MAX_SAMPLES) {
           list.shift();
+        }
+      }
+
+      if (procRes.ok) {
+        const activeNames = new Set(processes.map((p) => p.name));
+        for (const name of recentProcessSamples.keys()) {
+          if (!activeNames.has(name)) recentProcessSamples.delete(name);
         }
       }
 
@@ -342,6 +352,7 @@ export const createMetricsCollector = (deps: MetricsCollectorDeps): MetricsColle
       }
       if (running) {
         timer = setTimeout(tick, intervalMs);
+        timer.unref();
       }
     };
 
@@ -362,6 +373,7 @@ export const createMetricsCollector = (deps: MetricsCollectorDeps): MetricsColle
 
   return {
     collectCurrentMetrics,
+    getLatestFrame: () => latestFrame,
     getRecentSamples,
     getRecentProcessSamples,
     start,

@@ -1,5 +1,5 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
-import { CrashEvent, Result, ok, err, createAppError } from '@pm2-webui/shared';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
+import { CrashEvent, Result, ok, err, createAppError, SQLInputValue } from '@pm2-webui/shared';
 
 export interface AgentCrashRepoDeps {
   readonly db: SQLiteDatabase;
@@ -67,7 +67,7 @@ export const createAgentCrashRepo = (deps: AgentCrashRepoDeps): AgentCrashRepo =
                signal, crashed_at as crashedAt, logs_before_json as logsBeforeJson, logs_after_json as logsAfterJson
         FROM crash_events
       `;
-      const params: unknown[] = [];
+      const params: SQLInputValue[] = [];
       if (processName) {
         query += ` WHERE process_name = ?`;
         params.push(processName);
@@ -98,7 +98,7 @@ export const createAgentCrashRepo = (deps: AgentCrashRepoDeps): AgentCrashRepo =
   const purgeOlderThan = (timestamp: number): Result<number> => {
     try {
       const info = purgeStmt.run(timestamp);
-      return ok(info.changes);
+      return ok(Number(info.changes));
     } catch (error) {
       return err(
         createAppError('INTERNAL_ERROR', 'Failed to purge crash events', undefined, error),
