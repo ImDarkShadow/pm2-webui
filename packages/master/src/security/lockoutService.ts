@@ -22,7 +22,6 @@ export interface LockoutService {
   readonly checkLockout: (ip: string, username?: string) => LockoutStatus;
   readonly recordFailure: (ip: string, username?: string) => Promise<void>;
   readonly recordSuccess: (ip: string, username?: string) => Promise<void>;
-  readonly getDelayMs: (ip: string, username?: string) => number;
 }
 
 export const createLockoutService = (deps: LockoutServiceDeps): LockoutService => {
@@ -38,17 +37,29 @@ export const createLockoutService = (deps: LockoutServiceDeps): LockoutService =
 
   const getCompoundKey = (ip: string, username: string) => `${username.toLowerCase()}:${ip}`;
 
-  const checkTracker = (tracker?: AttemptTracker): LockoutStatus => {
+  const pruneExpired = (map: Map<string, AttemptTracker>, now: number) => {
+    for (const [k, t] of map.entries()) {
+      const expiredLock = t.lockedUntil !== undefined && t.lockedUntil <= now;
+      const stale = now - t.lastAttemptAt > lockoutDurationMs;
+      if (expiredLock || stale) map.delete(k);
+    }
+  };
+
+  const checkTracker = (map: Map<string, AttemptTracker>, key: string): LockoutStatus => {
+    const tracker = map.get(key);
     if (!tracker) return { isLocked: false };
     const now = Date.now();
 
-    if (tracker.lockedUntil && tracker.lockedUntil > now) {
-      const remainingSeconds = Math.ceil((tracker.lockedUntil - now) / 1000);
-      return {
-        isLocked: true,
-        remainingSeconds,
-        reason: `Too many failed attempts. Try again in ${remainingSeconds}s.`,
-      };
+    if (tracker.lockedUntil) {
+      if (tracker.lockedUntil > now) {
+        const remainingSeconds = Math.ceil((tracker.lockedUntil - now) / 1000);
+        return {
+          isLocked: true,
+          remainingSeconds,
+          reason: `Too many failed attempts. Try again in ${remainingSeconds}s.`,
+        };
+      }
+      map.delete(key);
     }
 
     return { isLocked: false };
@@ -58,12 +69,12 @@ export const createLockoutService = (deps: LockoutServiceDeps): LockoutService =
     const now = Date.now();
 
     // 1. Check IP tracker
-    const ipStatus = checkTracker(ipAttempts.get(ip));
+    const ipStatus = checkTracker(ipAttempts, ip);
     if (ipStatus.isLocked) return ipStatus;
 
     // 2. Check compound (username+IP) tracker
     if (username) {
-      const compoundStatus = checkTracker(compoundAttempts.get(getCompoundKey(ip, username)));
+      const compoundStatus = checkTracker(compoundAttempts, getCompoundKey(ip, username));
       if (compoundStatus.isLocked) return compoundStatus;
 
       // 3. Check persistent User account lockout in database
@@ -88,7 +99,13 @@ export const createLockoutService = (deps: LockoutServiceDeps): LockoutService =
 
   const updateTracker = (map: Map<string, AttemptTracker>, key: string, limit: number) => {
     const now = Date.now();
-    const current = map.get(key) || { count: 0, lastAttemptAt: now };
+    if (map.size > 500) pruneExpired(map, now);
+    const existing = map.get(key);
+    const expired =
+      existing &&
+      ((existing.lockedUntil !== undefined && existing.lockedUntil <= now) ||
+        now - existing.lastAttemptAt > lockoutDurationMs);
+    const current = !existing || expired ? { count: 0, lastAttemptAt: now } : existing;
     current.count += 1;
     current.lastAttemptAt = now;
 
@@ -143,20 +160,9 @@ export const createLockoutService = (deps: LockoutServiceDeps): LockoutService =
     }
   };
 
-  const getDelayMs = (ip: string, username?: string): number => {
-    const compound = username ? compoundAttempts.get(getCompoundKey(ip, username)) : undefined;
-    const ipTrack = ipAttempts.get(ip);
-    const count = Math.max(compound?.count || 0, ipTrack?.count || 0);
-
-    if (count <= 1) return 0;
-    // Progressive backoff: 2nd attempt -> 200ms, 3rd -> 500ms, 4th -> 1000ms
-    return Math.min(1500, Math.pow(2, count - 1) * 100);
-  };
-
   return {
     checkLockout,
     recordFailure,
     recordSuccess,
-    getDelayMs,
   };
 };

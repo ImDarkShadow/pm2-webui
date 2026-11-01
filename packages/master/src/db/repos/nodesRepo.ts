@@ -1,4 +1,4 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import {
   NodeState,
   NodeStatus,
@@ -7,6 +7,7 @@ import {
   ok,
   err,
   createAppError,
+  SQLInputValue,
 } from '@pm2-webui/shared';
 
 export interface NodesRepoDeps {
@@ -15,7 +16,6 @@ export interface NodesRepoDeps {
 
 export interface NodesRepo {
   readonly findById: (id: string) => Result<NodeState | null>;
-  readonly findByPublicKey: (publicKey: string) => Result<NodeState | null>;
   readonly create: (node: NodeState) => Result<NodeState>;
   readonly updateStatus: (
     id: string,
@@ -37,15 +37,6 @@ export const createNodesRepo = (deps: NodesRepoDeps): NodesRepo => {
            cpu_cores as cpuCores
     FROM nodes
     WHERE id = ?
-  `);
-
-  const findByPublicKeyStmt = db.prepare(`
-    SELECT id, public_key as publicKey, hostname, ip_address as ipAddress, port,
-           connectivity_mode as connectivityMode, status, version,
-           last_seen_at as lastSeenAt, enrolled_at as enrolledAt,
-           cpu_cores as cpuCores
-    FROM nodes
-    WHERE public_key = ?
   `);
 
   const insertNodeStmt = db.prepare(`
@@ -81,17 +72,6 @@ export const createNodesRepo = (deps: NodesRepoDeps): NodesRepo => {
       return ok(row);
     } catch (error) {
       return err(createAppError('INTERNAL_ERROR', 'Failed to find node by id', undefined, error));
-    }
-  };
-
-  const findByPublicKey = (publicKey: string): Result<NodeState | null> => {
-    try {
-      const row = (findByPublicKeyStmt.get(publicKey) as NodeState | undefined) ?? null;
-      return ok(row);
-    } catch (error) {
-      return err(
-        createAppError('INTERNAL_ERROR', 'Failed to find node by public key', undefined, error),
-      );
     }
   };
 
@@ -156,7 +136,7 @@ export const createNodesRepo = (deps: NodesRepoDeps): NodesRepo => {
                cpu_cores as cpuCores
         FROM nodes
       `;
-      const params: unknown[] = [];
+      const params: SQLInputValue[] = [];
 
       if (filters?.status) {
         query += ` WHERE status = ?`;
@@ -166,7 +146,7 @@ export const createNodesRepo = (deps: NodesRepoDeps): NodesRepo => {
       query += ` ORDER BY last_seen_at DESC`;
 
       const stmt = db.prepare(query);
-      const rows = stmt.all(...params) as NodeState[];
+      const rows = stmt.all(...params) as unknown as NodeState[];
       return ok(rows);
     } catch (error) {
       return err(createAppError('INTERNAL_ERROR', 'Failed to list nodes', undefined, error));
@@ -184,7 +164,6 @@ export const createNodesRepo = (deps: NodesRepoDeps): NodesRepo => {
 
   return {
     findById,
-    findByPublicKey,
     create,
     updateStatus,
     updateLastSeen,

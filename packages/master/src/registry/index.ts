@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   NodeState,
   NodeStatus,
@@ -7,11 +8,15 @@ import {
   err,
   createAppError,
   generateChallenge,
+  generateX25519KeyPair,
+  deriveRelaySessionKey,
+  signData,
   verifyData,
   Ed25519KeyPair,
   HandshakeInitPayload,
   HandshakeChallengePayload,
   HandshakeAckPayload,
+  transitionEnrollmentState,
   APP_VERSION,
 } from '@pm2-webui/shared';
 import { NodesRepo } from '../db/repos/nodesRepo.js';
@@ -33,7 +38,17 @@ interface PendingChallenge {
   readonly agentId: string;
   readonly publicKey: string;
   readonly challenge: string;
+  readonly masterEcdhPublicKey: string;
+  readonly masterEcdhPrivateKey: string;
   readonly expiresAt: number;
+  readonly existingNodeUpdate?: {
+    readonly hostname: string;
+    readonly ipAddress: string;
+    readonly port: number;
+    readonly version: string;
+    readonly cpuCores?: number;
+    readonly isValidJoinToken: boolean;
+  };
 }
 
 export interface NodeRegistry {
@@ -42,7 +57,9 @@ export interface NodeRegistry {
     readonly agentId: string;
     readonly signature: string;
     readonly timestamp: number;
+    readonly ecdhPublicKey?: string;
   }) => Result<HandshakeAckPayload>;
+  readonly consumeSessionKey: (agentId: string) => Buffer | null;
   readonly approveNode: (nodeId: string, adminUserId: string, ipAddress: string) => Result<void>;
   readonly rejectNode: (
     nodeId: string,
@@ -70,39 +87,69 @@ export const createNodeRegistry = (deps: NodeRegistryDeps): NodeRegistry => {
   const clusterJoinToken =
     deps.joinToken || process.env.CLUSTER_JOIN_TOKEN || process.env.JOIN_TOKEN;
 
-  // In-memory challenge store for active handshakes (60s TTL)
+  // In-memory challenge store (60s TTL) & negotiated E2EE session keys per handshake (60s TTL)
   const activeChallenges = new Map<string, PendingChallenge>();
+  const activeSessionKeys = new Map<string, { readonly key: Buffer; readonly expiresAt: number }>();
+
+  const pruneExpired = (now: number) => {
+    for (const [id, entry] of activeChallenges.entries()) {
+      if (entry.expiresAt <= now) activeChallenges.delete(id);
+    }
+    for (const [id, entry] of activeSessionKeys.entries()) {
+      if (entry.expiresAt <= now) activeSessionKeys.delete(id);
+    }
+  };
 
   const initiateHandshake = (init: HandshakeInitPayload): Result<HandshakeChallengePayload> => {
+    const now = Date.now();
+    pruneExpired(now);
+
     const challenge = generateChallenge(32);
-    const expiresAt = Date.now() + 60_000;
+    const masterEcdh = generateX25519KeyPair();
+    const expiresAt = now + 60_000;
 
-    activeChallenges.set(init.agentId, {
-      agentId: init.agentId,
-      publicKey: init.publicKey,
-      challenge,
-      expiresAt,
-    });
+    // Check if node exists so we pin its registered publicKey on reconnect
+    const existingRes = nodesRepo.findById(init.agentId);
+    const existingNode = existingRes.ok ? existingRes.value : null;
+    const pinnedPublicKey = existingNode ? existingNode.publicKey : init.publicKey;
 
-    const isValidJoinToken = Boolean(
+    let isValidJoinToken = false;
+    if (
       clusterJoinToken &&
       typeof clusterJoinToken === 'string' &&
       clusterJoinToken.length > 0 &&
-      init.joinToken &&
-      init.joinToken === clusterJoinToken,
-    );
+      init.joinToken
+    ) {
+      const providedBuf = Buffer.from(init.joinToken, 'utf8');
+      const expectedBuf = Buffer.from(clusterJoinToken, 'utf8');
+      isValidJoinToken =
+        providedBuf.length === expectedBuf.length && crypto.timingSafeEqual(providedBuf, expectedBuf);
+    }
+
+    activeChallenges.set(init.agentId, {
+      agentId: init.agentId,
+      publicKey: pinnedPublicKey,
+      challenge,
+      masterEcdhPublicKey: masterEcdh.publicKey,
+      masterEcdhPrivateKey: masterEcdh.privateKey,
+      expiresAt,
+      existingNodeUpdate: existingNode
+        ? {
+            hostname: init.hostname,
+            ipAddress: init.ipAddress ?? existingNode.ipAddress,
+            port: init.port,
+            version: init.version || existingNode.version || APP_VERSION,
+            cpuCores: init.cpuCores ?? existingNode.cpuCores,
+            isValidJoinToken,
+          }
+        : undefined,
+    });
 
     const initialStatus: NodeStatus = isValidJoinToken ? 'online' : 'pending';
-    const isLoopback =
-      init.ipAddress === '127.0.0.1' ||
-      init.ipAddress === '::1' ||
-      init.ipAddress === 'localhost';
-    const connectivityMode: ConnectivityMode = isLoopback ? 'direct' : 'relay';
+    const connectivityMode: ConnectivityMode = 'relay';
 
-    // Check if node exists
-    const existingRes = nodesRepo.findById(init.agentId);
-    if (existingRes.ok && !existingRes.value) {
-      // Register node (auto-enroll as online if valid join token is provided, else pending)
+    if (existingRes.ok && !existingNode) {
+      // Only create brand-new nodes before verification; existing nodes wait until signature passes
       const newNode: NodeState = {
         id: init.agentId,
         hostname: init.hostname,
@@ -112,8 +159,8 @@ export const createNodeRegistry = (deps: NodeRegistryDeps): NodeRegistry => {
         connectivityMode,
         status: initialStatus,
         version: init.version || APP_VERSION,
-        enrolledAt: Date.now(),
-        lastSeenAt: Date.now(),
+        enrolledAt: now,
+        lastSeenAt: now,
         cpuCores: init.cpuCores,
       };
       nodesRepo.create(newNode);
@@ -134,47 +181,17 @@ export const createNodeRegistry = (deps: NodeRegistryDeps): NodeRegistry => {
           }),
         });
       }
-    } else if (existingRes.ok && existingRes.value) {
-      const existingNode = existingRes.value;
-      const targetStatus =
-        existingNode.status === 'pending' && isValidJoinToken ? 'online' : existingNode.status;
-
-      // Update existing node's latest IP, version, connectivity mode, and last seen
-      nodesRepo.create({
-        id: init.agentId,
-        hostname: init.hostname,
-        ipAddress: init.ipAddress ?? existingNode.ipAddress,
-        port: init.port,
-        publicKey: init.publicKey,
-        connectivityMode,
-        status: targetStatus,
-        version: init.version || existingNode.version || APP_VERSION,
-        enrolledAt: existingNode.enrolledAt,
-        lastSeenAt: Date.now(),
-        cpuCores: init.cpuCores ?? existingNode.cpuCores,
-      });
-
-      if (existingNode.status === 'pending' && isValidJoinToken) {
-        logger?.info?.(
-          `Pending node ${init.agentId} (${init.hostname}) auto-approved via valid cluster join token`,
-        );
-        auditRepo.insert({
-          userId: 'system:join-token',
-          nodeId: init.agentId,
-          action: 'node:auto_enroll',
-          status: 'success',
-          ipAddress: init.ipAddress ?? '127.0.0.1',
-          detailsJson: JSON.stringify({
-            hostname: init.hostname,
-            reason: 'Pending node authenticated with valid cluster join token',
-          }),
-        });
-      }
     }
 
+    const masterSigRes = signData(
+      `${challenge}:${masterEcdh.publicKey}`,
+      masterKeyPair.privateKey,
+    );
     return ok({
       challenge,
       masterPublicKey: masterKeyPair.publicKey,
+      ecdhPublicKey: masterEcdh.publicKey,
+      masterSignature: masterSigRes.ok ? masterSigRes.value : undefined,
     });
   };
 
@@ -182,8 +199,9 @@ export const createNodeRegistry = (deps: NodeRegistryDeps): NodeRegistry => {
     readonly agentId: string;
     readonly signature: string;
     readonly timestamp: number;
+    readonly ecdhPublicKey?: string;
   }): Result<HandshakeAckPayload> => {
-    const { agentId, signature, timestamp } = options;
+    const { agentId, signature, timestamp, ecdhPublicKey } = options;
 
     const pending = activeChallenges.get(agentId);
     if (!pending) {
@@ -201,7 +219,9 @@ export const createNodeRegistry = (deps: NodeRegistryDeps): NodeRegistry => {
       return err(createAppError('UNAUTHORIZED', 'Handshake timestamp drift exceeds 60s'));
     }
 
-    const payloadToVerify = `${pending.challenge}:${timestamp}`;
+    const payloadToVerify = ecdhPublicKey
+      ? `${pending.challenge}:${timestamp}:${ecdhPublicKey}:${pending.masterEcdhPublicKey}`
+      : `${pending.challenge}:${timestamp}`;
     const isValid = verifyData(payloadToVerify, signature, pending.publicKey);
     activeChallenges.delete(agentId);
 
@@ -220,17 +240,69 @@ export const createNodeRegistry = (deps: NodeRegistryDeps): NodeRegistry => {
       return err(createAppError('FORBIDDEN', `Node is ${node.status}`));
     }
 
+    // Apply existing-node metadata updates and join-token auto-approval only after signature verification
     let finalStatus = node.status;
-    if (node.status === 'online' || node.status === 'offline') {
+    if (pending.existingNodeUpdate) {
+      const upd = pending.existingNodeUpdate;
+      const autoApprove = node.status === 'pending' && upd.isValidJoinToken;
+      finalStatus = autoApprove ? 'online' : node.status;
+      nodesRepo.create({
+        id: agentId,
+        hostname: upd.hostname,
+        ipAddress: upd.ipAddress,
+        port: upd.port,
+        publicKey: node.publicKey,
+        connectivityMode: 'relay',
+        status: finalStatus,
+        version: upd.version,
+        enrolledAt: node.enrolledAt,
+        lastSeenAt: Date.now(),
+        cpuCores: upd.cpuCores,
+      });
+      if (autoApprove) {
+        logger?.info?.(
+          `Pending node ${agentId} (${upd.hostname}) auto-approved via valid cluster join token`,
+        );
+        auditRepo.insert({
+          userId: 'system:join-token',
+          nodeId: agentId,
+          action: 'node:auto_enroll',
+          status: 'success',
+          ipAddress: upd.ipAddress,
+          detailsJson: JSON.stringify({
+            hostname: upd.hostname,
+            reason: 'Pending node authenticated with valid cluster join token',
+          }),
+        });
+      }
+    }
+
+    if (finalStatus === 'online' || finalStatus === 'offline') {
       nodesRepo.updateStatus(agentId, 'online');
       finalStatus = 'online';
     }
 
+    if (finalStatus === 'online' && ecdhPublicKey) {
+      const sessionKey = deriveRelaySessionKey(
+        pending.masterEcdhPrivateKey,
+        ecdhPublicKey,
+        pending.challenge,
+      );
+      activeSessionKeys.set(agentId, { key: sessionKey, expiresAt: Date.now() + 60_000 });
+    }
+
     return ok({
       status: finalStatus,
-      masterVersion: '1.0.0',
+      masterVersion: APP_VERSION,
       serverTime: Date.now(),
     });
+  };
+
+  const consumeSessionKey = (agentId: string): Buffer | null => {
+    const entry = activeSessionKeys.get(agentId);
+    if (!entry) return null;
+    activeSessionKeys.delete(agentId);
+    return entry.expiresAt > Date.now() ? entry.key : null;
   };
 
   const approveNode = (nodeId: string, adminUserId: string, ipAddress: string): Result<void> => {
@@ -239,7 +311,17 @@ export const createNodeRegistry = (deps: NodeRegistryDeps): NodeRegistry => {
       return err(createAppError('NOT_FOUND', 'Node not found'));
     }
 
-    nodesRepo.updateStatus(nodeId, 'online');
+    const transitionRes = transitionEnrollmentState(nodeRes.value.status, {
+      type: 'ADMIN_APPROVE',
+      userId: adminUserId,
+    });
+    if (!transitionRes.ok || transitionRes.value === 'unregistered') {
+      return transitionRes.ok
+        ? err(createAppError('VALIDATION_ERROR', 'Cannot transition node to unregistered'))
+        : transitionRes;
+    }
+
+    nodesRepo.updateStatus(nodeId, transitionRes.value);
 
     auditRepo.insert({
       userId: adminUserId,
@@ -338,6 +420,7 @@ export const createNodeRegistry = (deps: NodeRegistryDeps): NodeRegistry => {
   return {
     initiateHandshake,
     verifyHandshakeResponse,
+    consumeSessionKey,
     approveNode,
     rejectNode,
     revokeNode,

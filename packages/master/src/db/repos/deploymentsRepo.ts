@@ -1,4 +1,4 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import {
   DeploymentRecord,
   DeploymentStatus,
@@ -24,6 +24,7 @@ export interface DeploymentsRepo {
     extra?: { logs?: string; finishedAt?: number; durationMs?: number; errorMessage?: string },
   ) => Result<void>;
   readonly appendLogs: (id: string, chunk: string) => Result<void>;
+  readonly failStaleBuilds: () => Result<number>;
 }
 
 export const createDeploymentsRepo = (deps: DeploymentsRepoDeps): DeploymentsRepo => {
@@ -43,7 +44,7 @@ export const createDeploymentsRepo = (deps: DeploymentsRepoDeps): DeploymentsRep
     SELECT id, app_id as appId, app_name as appName, node_id as nodeId,
            release_id as releaseId, commit_hash as commitHash, commit_message as commitMessage,
            commit_author as commitAuthor, branch, status, trigger_type as triggerType,
-           triggered_by_username as triggeredByUsername, logs, duration_ms as durationMs,
+           triggered_by_username as triggeredByUsername, '' as logs, duration_ms as durationMs,
            started_at as startedAt, finished_at as finishedAt, error_message as errorMessage
     FROM deployments
     WHERE app_id = ?
@@ -55,7 +56,7 @@ export const createDeploymentsRepo = (deps: DeploymentsRepoDeps): DeploymentsRep
     SELECT id, app_id as appId, app_name as appName, node_id as nodeId,
            release_id as releaseId, commit_hash as commitHash, commit_message as commitMessage,
            commit_author as commitAuthor, branch, status, trigger_type as triggerType,
-           triggered_by_username as triggeredByUsername, logs, duration_ms as durationMs,
+           triggered_by_username as triggeredByUsername, '' as logs, duration_ms as durationMs,
            started_at as startedAt, finished_at as finishedAt, error_message as errorMessage
     FROM deployments
     ORDER BY started_at DESC
@@ -68,6 +69,20 @@ export const createDeploymentsRepo = (deps: DeploymentsRepoDeps): DeploymentsRep
       commit_author, branch, status, trigger_type, triggered_by_username, logs,
       duration_ms, started_at, finished_at, error_message
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const updateStatusStmt = db.prepare(`
+    UPDATE deployments SET
+      status = ?,
+      logs = COALESCE(?, logs),
+      finished_at = COALESCE(?, finished_at),
+      duration_ms = COALESCE(?, duration_ms),
+      error_message = COALESCE(?, error_message)
+    WHERE id = ?
+  `);
+
+  const appendLogsStmt = db.prepare(`
+    UPDATE deployments SET logs = COALESCE(logs, '') || ? WHERE id = ?
   `);
 
   const mapRow = (row: any): DeploymentRecord | null => {
@@ -161,17 +176,7 @@ export const createDeploymentsRepo = (deps: DeploymentsRepoDeps): DeploymentsRep
     extra: { logs?: string; finishedAt?: number; durationMs?: number; errorMessage?: string } = {},
   ): Result<void> => {
     try {
-      const stmt = db.prepare(`
-        UPDATE deployments SET
-          status = ?,
-          logs = COALESCE(?, logs),
-          finished_at = COALESCE(?, finished_at),
-          duration_ms = COALESCE(?, duration_ms),
-          error_message = COALESCE(?, error_message)
-        WHERE id = ?
-      `);
-
-      stmt.run(
+      updateStatusStmt.run(
         status,
         extra.logs ?? null,
         extra.finishedAt ?? null,
@@ -190,14 +195,27 @@ export const createDeploymentsRepo = (deps: DeploymentsRepoDeps): DeploymentsRep
 
   const appendLogs = (id: string, chunk: string): Result<void> => {
     try {
-      const stmt = db.prepare(`
-        UPDATE deployments SET logs = logs || ? WHERE id = ?
-      `);
-      stmt.run(chunk, id);
+      appendLogsStmt.run(chunk, id);
       return ok(undefined);
     } catch (error) {
       return err(
         createAppError('INTERNAL_ERROR', 'Failed to append deployment logs', undefined, error),
+      );
+    }
+  };
+
+  const failStaleBuilds = (): Result<number> => {
+    try {
+      const stmt = db.prepare(`
+        UPDATE deployments
+        SET status = 'failed', finished_at = ?, error_message = 'Master restarted during deployment'
+        WHERE status IN ('queued', 'building', 'deploying')
+      `);
+      const info = stmt.run(Date.now());
+      return ok(Number(info.changes));
+    } catch (error) {
+      return err(
+        createAppError('INTERNAL_ERROR', 'Failed to reconcile stale deployments', undefined, error),
       );
     }
   };
@@ -209,5 +227,6 @@ export const createDeploymentsRepo = (deps: DeploymentsRepoDeps): DeploymentsRep
     create,
     updateStatus,
     appendLogs,
+    failStaleBuilds,
   };
 };

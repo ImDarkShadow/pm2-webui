@@ -5,6 +5,9 @@ export interface PrometheusExportInput {
   readonly nodeMetrics: ReadonlyMap<string, { host?: HostMetrics; processes?: readonly ProcessInfo[] }>;
 }
 
+const escLabel = (val: unknown): string =>
+  String(val).replace(/\\/g, '\\\\').replace(/\n/g, '\\n').replace(/"/g, '\\"');
+
 export const formatPrometheusMetrics = (input: PrometheusExportInput): string => {
   const lines: string[] = [];
   const append = (line: string) => lines.push(line);
@@ -19,115 +22,86 @@ export const formatPrometheusMetrics = (input: PrometheusExportInput): string =>
   for (const node of input.nodes) {
     const isOnline = node.status === 'online' ? 1 : 0;
     append(
-      `pm2_node_status{node_id="${node.id}",hostname="${node.hostname}",ip="${node.ipAddress}",mode="${node.connectivityMode}"} ${isOnline}`,
+      `pm2_node_status{node_id="${escLabel(node.id)}",hostname="${escLabel(node.hostname)}",ip="${escLabel(node.ipAddress)}",mode="${escLabel(node.connectivityMode)}"} ${isOnline}`,
     );
   }
   append('');
 
-  append('# HELP pm2_process_status PM2 process status (1 = online, 0 = stopped/errored)');
-  append('# TYPE pm2_process_status gauge');
-  for (const node of input.nodes) {
-    const metrics = input.nodeMetrics.get(node.id);
-    const procs = metrics?.processes || [];
-    for (const p of procs) {
-      const isOnline = p.status === 'online' ? 1 : 0;
-      append(
-        `pm2_process_status{node_id="${node.id}",hostname="${node.hostname}",process="${p.name}",pm_id="${p.pmId}",exec_mode="${p.execMode}"} ${isOnline}`,
-      );
+  const emitProcessGauge = (
+    metricName: string,
+    help: string,
+    type: 'gauge' | 'counter',
+    valueOf: (p: ProcessInfo) => number | undefined,
+    extraLabels?: (p: ProcessInfo) => string,
+  ) => {
+    append(`# HELP ${metricName} ${help}`);
+    append(`# TYPE ${metricName} ${type}`);
+    for (const node of input.nodes) {
+      const procs = input.nodeMetrics.get(node.id)?.processes || [];
+      for (const p of procs) {
+        const val = valueOf(p);
+        if (val === undefined) continue;
+        const extra = extraLabels ? `,${extraLabels(p)}` : '';
+        append(
+          `${metricName}{node_id="${escLabel(node.id)}",hostname="${escLabel(node.hostname)}",process="${escLabel(p.name)}",pm_id="${escLabel(p.pmId)}"${extra}} ${val}`,
+        );
+      }
     }
-  }
-  append('');
+    append('');
+  };
 
-  append('# HELP pm2_process_cpu_percent PM2 process CPU utilization percentage');
-  append('# TYPE pm2_process_cpu_percent gauge');
-  for (const node of input.nodes) {
-    const metrics = input.nodeMetrics.get(node.id);
-    const procs = metrics?.processes || [];
-    for (const p of procs) {
-      const cpu = p.monit?.cpu ?? p.cpu ?? 0;
-      append(
-        `pm2_process_cpu_percent{node_id="${node.id}",hostname="${node.hostname}",process="${p.name}",pm_id="${p.pmId}"} ${cpu}`,
-      );
-    }
-  }
-  append('');
+  emitProcessGauge(
+    'pm2_process_status',
+    'PM2 process status (1 = online, 0 = stopped/errored)',
+    'gauge',
+    (p) => (p.status === 'online' ? 1 : 0),
+    (p) => `exec_mode="${escLabel(p.execMode)}"`,
+  );
+  emitProcessGauge(
+    'pm2_process_cpu_percent',
+    'PM2 process CPU utilization percentage',
+    'gauge',
+    (p) => p.monit?.cpu ?? p.cpu ?? 0,
+  );
+  emitProcessGauge(
+    'pm2_process_memory_bytes',
+    'PM2 process Resident Set Size (RSS) memory in bytes',
+    'gauge',
+    (p) => p.monit?.memory ?? p.memory ?? 0,
+  );
+  emitProcessGauge(
+    'pm2_process_restarts_total',
+    'Total number of restarts for process',
+    'counter',
+    (p) => p.restarts ?? 0,
+  );
+  emitProcessGauge(
+    'pm2_process_event_loop_delay_seconds',
+    'Node.js event loop delay in seconds',
+    'gauge',
+    (p) =>
+      p.eventLoopDelayMs !== undefined && Number.isFinite(p.eventLoopDelayMs)
+        ? Number((p.eventLoopDelayMs / 1000).toFixed(4))
+        : undefined,
+  );
 
-  append('# HELP pm2_process_memory_bytes PM2 process Resident Set Size (RSS) memory in bytes');
-  append('# TYPE pm2_process_memory_bytes gauge');
-  for (const node of input.nodes) {
-    const metrics = input.nodeMetrics.get(node.id);
-    const procs = metrics?.processes || [];
-    for (const p of procs) {
-      const mem = p.monit?.memory ?? p.memory ?? 0;
-      append(
-        `pm2_process_memory_bytes{node_id="${node.id}",hostname="${node.hostname}",process="${p.name}",pm_id="${p.pmId}"} ${mem}`,
-      );
+  const emitNodeGauge = (metricName: string, help: string, valueOf: (h: HostMetrics) => number) => {
+    append(`# HELP ${metricName} ${help}`);
+    append(`# TYPE ${metricName} gauge`);
+    for (const node of input.nodes) {
+      const host = input.nodeMetrics.get(node.id)?.host;
+      if (host) {
+        append(
+          `${metricName}{node_id="${escLabel(node.id)}",hostname="${escLabel(node.hostname)}"} ${valueOf(host)}`,
+        );
+      }
     }
-  }
-  append('');
+    append('');
+  };
 
-  append('# HELP pm2_process_restarts_total Total number of restarts for process');
-  append('# TYPE pm2_process_restarts_total counter');
-  for (const node of input.nodes) {
-    const metrics = input.nodeMetrics.get(node.id);
-    const procs = metrics?.processes || [];
-    for (const p of procs) {
-      append(
-        `pm2_process_restarts_total{node_id="${node.id}",hostname="${node.hostname}",process="${p.name}",pm_id="${p.pmId}"} ${p.restarts ?? 0}`,
-      );
-    }
-  }
-  append('');
-
-  append('# HELP pm2_process_event_loop_delay_seconds Node.js event loop delay in seconds');
-  append('# TYPE pm2_process_event_loop_delay_seconds gauge');
-  for (const node of input.nodes) {
-    const metrics = input.nodeMetrics.get(node.id);
-    const procs = metrics?.processes || [];
-    for (const p of procs) {
-      const delaySec = ((p.eventLoopDelayMs ?? 0.5) / 1000).toFixed(4);
-      append(
-        `pm2_process_event_loop_delay_seconds{node_id="${node.id}",hostname="${node.hostname}",process="${p.name}",pm_id="${p.pmId}"} ${delaySec}`,
-      );
-    }
-  }
-  append('');
-
-  append('# HELP pm2_node_cpu_utilization_percent Host CPU utilization percentage');
-  append('# TYPE pm2_node_cpu_utilization_percent gauge');
-  for (const node of input.nodes) {
-    const metrics = input.nodeMetrics.get(node.id);
-    if (metrics?.host) {
-      append(
-        `pm2_node_cpu_utilization_percent{node_id="${node.id}",hostname="${node.hostname}"} ${metrics.host.cpu.usagePercent}`,
-      );
-    }
-  }
-  append('');
-
-  append('# HELP pm2_node_memory_used_bytes Host RAM used in bytes');
-  append('# TYPE pm2_node_memory_used_bytes gauge');
-  for (const node of input.nodes) {
-    const metrics = input.nodeMetrics.get(node.id);
-    if (metrics?.host) {
-      append(
-        `pm2_node_memory_used_bytes{node_id="${node.id}",hostname="${node.hostname}"} ${metrics.host.memory.used}`,
-      );
-    }
-  }
-  append('');
-
-  append('# HELP pm2_node_disk_used_bytes Host disk space used in bytes');
-  append('# TYPE pm2_node_disk_used_bytes gauge');
-  for (const node of input.nodes) {
-    const metrics = input.nodeMetrics.get(node.id);
-    if (metrics?.host) {
-      append(
-        `pm2_node_disk_used_bytes{node_id="${node.id}",hostname="${node.hostname}"} ${metrics.host.disk.used}`,
-      );
-    }
-  }
-  append('');
+  emitNodeGauge('pm2_node_cpu_utilization_percent', 'Host CPU utilization percentage', (h) => h.cpu.usagePercent);
+  emitNodeGauge('pm2_node_memory_used_bytes', 'Host RAM used in bytes', (h) => h.memory.used);
+  emitNodeGauge('pm2_node_disk_used_bytes', 'Host disk space used in bytes', (h) => h.disk.used);
 
   return lines.join('\n') + '\n';
 };

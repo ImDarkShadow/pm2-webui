@@ -1,6 +1,6 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import crypto from 'node:crypto';
-import { Result, ok, err, createAppError } from '@pm2-webui/shared';
+import { Result, ok, err, createAppError, withTransaction } from '@pm2-webui/shared';
 
 export interface RecoveryCodesRepoDeps {
   readonly db: SQLiteDatabase;
@@ -29,14 +29,13 @@ export const createRecoveryCodesRepo = (deps: RecoveryCodesRepoDeps): RecoveryCo
     VALUES (?, ?, ?, NULL, ?)
   `);
 
-  const findUnusedStmt = db.prepare(`
-    SELECT id, user_id as userId, code_hash as codeHash, used_at as usedAt, created_at as createdAt
-    FROM two_factor_recovery_codes
-    WHERE user_id = ? AND code_hash = ? AND used_at IS NULL
-  `);
-
   const markUsedStmt = db.prepare(`
-    UPDATE two_factor_recovery_codes SET used_at = ? WHERE id = ?
+    UPDATE two_factor_recovery_codes SET used_at = ?
+    WHERE id = (
+      SELECT id FROM two_factor_recovery_codes
+      WHERE user_id = ? AND code_hash = ? AND used_at IS NULL
+      LIMIT 1
+    )
   `);
 
   const countUnusedStmt = db.prepare(`
@@ -51,15 +50,13 @@ export const createRecoveryCodesRepo = (deps: RecoveryCodesRepoDeps): RecoveryCo
   const createBatch = (userId: string, codeHashes: readonly string[]): Result<void> => {
     try {
       const now = Date.now();
-      const insertMany = db.transaction((hashes: readonly string[]) => {
+      withTransaction(db, () => {
         // Clear existing codes first
         deleteForUserStmt.run(userId);
-        for (const hash of hashes) {
+        for (const hash of codeHashes) {
           insertStmt.run(crypto.randomUUID(), userId, hash, now);
         }
       });
-
-      insertMany(codeHashes);
       return ok(undefined);
     } catch (error) {
       return err(
@@ -70,13 +67,8 @@ export const createRecoveryCodesRepo = (deps: RecoveryCodesRepoDeps): RecoveryCo
 
   const consumeCode = (userId: string, codeHash: string): Result<boolean> => {
     try {
-      const row = findUnusedStmt.get(userId, codeHash) as RecoveryCodeRow | undefined;
-      if (!row) {
-        return ok(false);
-      }
-
-      markUsedStmt.run(Date.now(), row.id);
-      return ok(true);
+      const info = markUsedStmt.run(Date.now(), userId, codeHash);
+      return ok(info.changes > 0);
     } catch (error) {
       return err(
         createAppError('INTERNAL_ERROR', 'Failed to verify recovery code', undefined, error),

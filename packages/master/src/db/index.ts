@@ -1,8 +1,8 @@
-import Database, { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Result, ok, err, createAppError } from '@pm2-webui/shared';
+import { Result, ok, err, createAppError, withTransaction } from '@pm2-webui/shared';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -62,9 +62,10 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS two_factor_recovery_codes (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  code_hash TEXT NOT NULL UNIQUE,
+  code_hash TEXT NOT NULL,
   used_at INTEGER,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  UNIQUE(user_id, code_hash)
 );
 
 CREATE INDEX IF NOT EXISTS idx_recovery_user ON two_factor_recovery_codes(user_id);
@@ -110,6 +111,9 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   ip_address TEXT NOT NULL,
   details_json TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_audit_logs_ts ON audit_logs(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_node ON audit_logs(node_id);
 
 CREATE TABLE IF NOT EXISTS global_settings (
   key TEXT PRIMARY KEY,
@@ -198,10 +202,8 @@ export const createMasterDatabase = (deps: MasterDbDeps): MasterDatabase => {
     fs.mkdirSync(dir, { recursive: true });
   }
 
-  const db = new Database(dbPath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('synchronous = NORMAL');
-  db.pragma('foreign_keys = ON');
+  const db = new SQLiteDatabase(dbPath, { timeout: 5000 });
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;');
 
   const runMigrations = (): Result<number> => {
     try {
@@ -223,10 +225,10 @@ export const createMasterDatabase = (deps: MasterDbDeps): MasterDatabase => {
       // Baseline 001_master_init
       const baselineRow = getMigrationStmt.get('001_master_init.sql');
       if (!baselineRow) {
-        db.transaction(() => {
+        withTransaction(db, () => {
           db.exec(MASTER_INIT_SQL);
           insertMigrationStmt.run('001_master_init.sql', Date.now());
-        })();
+        });
         appliedCount++;
       } else {
         // First perform auto-migration column checks for existing tables BEFORE creating new indexes
@@ -238,7 +240,7 @@ export const createMasterDatabase = (deps: MasterDbDeps): MasterDatabase => {
         const tableSet = new Set(tables);
 
         if (tableSet.has('users')) {
-          const userCols = db.pragma('table_info(users)') as { name: string }[];
+          const userCols = db.prepare('PRAGMA table_info(users)').all() as { name: string }[];
           const userColNames = new Set(userCols.map((c) => c.name));
           if (!userColNames.has('two_factor_enabled')) {
             db.exec('ALTER TABLE users ADD COLUMN two_factor_enabled INTEGER NOT NULL DEFAULT 0;');
@@ -263,7 +265,7 @@ export const createMasterDatabase = (deps: MasterDbDeps): MasterDatabase => {
         }
 
         if (tableSet.has('sessions')) {
-          const sessionCols = db.pragma('table_info(sessions)') as { name: string }[];
+          const sessionCols = db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[];
           const sessionColNames = new Set(sessionCols.map((c) => c.name));
           if (!sessionColNames.has('family_id')) {
             db.exec("ALTER TABLE sessions ADD COLUMN family_id TEXT NOT NULL DEFAULT 'legacy';");
@@ -286,7 +288,7 @@ export const createMasterDatabase = (deps: MasterDbDeps): MasterDatabase => {
         }
 
         if (tableSet.has('nodes')) {
-          const nodeCols = db.pragma('table_info(nodes)') as { name: string }[];
+          const nodeCols = db.prepare('PRAGMA table_info(nodes)').all() as { name: string }[];
           const nodeColNames = new Set(nodeCols.map((c) => c.name));
           if (!nodeColNames.has('cpu_cores')) {
             db.exec('ALTER TABLE nodes ADD COLUMN cpu_cores INTEGER;');

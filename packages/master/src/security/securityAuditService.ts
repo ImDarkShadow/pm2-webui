@@ -25,6 +25,8 @@ export type SecurityAuditEvent =
   | 'token:revoked'
   | 'token:used'
   | 'user:created'
+  | 'user:role_changed'
+  | 'user:deleted'
   | 'user:password_changed'
   | 'user:password_change_failed'
   | 'security:alert';

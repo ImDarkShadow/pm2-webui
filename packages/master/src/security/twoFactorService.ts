@@ -29,7 +29,7 @@ export interface TwoFactorService {
     userId: string,
     secret: string,
     code: string,
-    recoveryCodes: readonly string[],
+    recoveryCodes?: readonly string[],
   ) => Promise<Result<void>>;
   readonly disable: (userId: string) => Promise<Result<void>>;
   readonly verifyCodeOrRecovery: (
@@ -40,6 +40,10 @@ export interface TwoFactorService {
 
 export const createTwoFactorService = (deps: TwoFactorServiceDeps): TwoFactorService => {
   const { usersRepo, recoveryCodesRepo, encryptionKey } = deps;
+  const pendingSetups = new Map<
+    string,
+    { secret: string; recoveryCodes: readonly string[]; expiresAt: number }
+  >();
 
   const getStatus = (userId: string): Result<TwoFactorStatus> => {
     const userRes = usersRepo.findById(userId);
@@ -57,6 +61,11 @@ export const createTwoFactorService = (deps: TwoFactorServiceDeps): TwoFactorSer
   };
 
   const generateSetup = (userId: string, username: string): Result<TwoFactorSetupResult> => {
+    const now = Date.now();
+    for (const [id, entry] of pendingSetups.entries()) {
+      if (entry.expiresAt < now) pendingSetups.delete(id);
+    }
+
     const secret = generateTotpSecret();
     const otpauthUri = generateTotpUri({
       secret,
@@ -64,6 +73,12 @@ export const createTwoFactorService = (deps: TwoFactorServiceDeps): TwoFactorSer
       issuer: 'PM2 Web UI',
     });
     const recoveryCodes = generateRecoveryCodes(8);
+
+    pendingSetups.set(userId, {
+      secret,
+      recoveryCodes,
+      expiresAt: now + 10 * 60 * 1000,
+    });
 
     return ok({
       secret,
@@ -76,24 +91,30 @@ export const createTwoFactorService = (deps: TwoFactorServiceDeps): TwoFactorSer
     userId: string,
     secret: string,
     code: string,
-    recoveryCodes: readonly string[],
   ): Promise<Result<void>> => {
+    const pending = pendingSetups.get(userId);
+    if (!pending || pending.expiresAt < Date.now() || pending.secret !== secret) {
+      return err(
+        createAppError('VALIDATION_ERROR', 'Invalid or expired 2FA setup session; restart setup'),
+      );
+    }
+
     const cleanCode = code.replace(/[\s-]+/g, '').trim();
-    const isValid = verifyTotpCode(secret, cleanCode, 1);
+    const isValid = verifyTotpCode(pending.secret, cleanCode, 1);
     if (!isValid) {
       return err(createAppError('VALIDATION_ERROR', 'Invalid 6-digit authenticator code'));
     }
 
     let secretEnc: string;
     try {
-      secretEnc = encryptSecret(secret, encryptionKey);
+      secretEnc = encryptSecret(pending.secret, encryptionKey);
     } catch (error) {
       return err(
         createAppError('CRYPTO_ERROR', 'Failed to encrypt 2FA secret at rest', undefined, error),
       );
     }
 
-    const hashedCodes = recoveryCodes.map(hashRecoveryCode);
+    const hashedCodes = pending.recoveryCodes.map(hashRecoveryCode);
     const storeRes = recoveryCodesRepo.createBatch(userId, hashedCodes);
     if (!storeRes.ok) {
       return storeRes;
@@ -101,9 +122,11 @@ export const createTwoFactorService = (deps: TwoFactorServiceDeps): TwoFactorSer
 
     const updateRes = usersRepo.set2FA(userId, true, secretEnc);
     if (!updateRes.ok) {
+      recoveryCodesRepo.deleteAllForUser(userId);
       return updateRes;
     }
 
+    pendingSetups.delete(userId);
     return ok(undefined);
   };
 
@@ -127,8 +150,11 @@ export const createTwoFactorService = (deps: TwoFactorServiceDeps): TwoFactorSer
     }
 
     const user = userRes.value;
-    if (!user.twoFactorEnabled || !user.twoFactorSecretEnc) {
+    if (!user.twoFactorEnabled) {
       return ok(true);
+    }
+    if (!user.twoFactorSecretEnc) {
+      return ok(false);
     }
 
     const cleanInput = codeOrRecovery.replace(/[\s-]+/g, '').trim();

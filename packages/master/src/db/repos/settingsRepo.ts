@@ -1,4 +1,4 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import { GlobalSettings, Result, ok, err, createAppError } from '@pm2-webui/shared';
 
 export interface SettingsRepoDeps {

@@ -38,9 +38,10 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS two_factor_recovery_codes (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  code_hash TEXT NOT NULL UNIQUE,
+  code_hash TEXT NOT NULL,
   used_at INTEGER,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  UNIQUE(user_id, code_hash)
 );
 
 CREATE INDEX IF NOT EXISTS idx_recovery_user ON two_factor_recovery_codes(user_id);

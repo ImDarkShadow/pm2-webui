@@ -1,4 +1,4 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import crypto from 'node:crypto';
 import { GitAppConfig, Result, ok, err, createAppError } from '@pm2-webui/shared';
 
@@ -65,6 +65,16 @@ export const createGitAppsRepo = (deps: GitAppsRepoDeps): GitAppsRepo => {
       install_command, build_command, start_script, exec_mode, instances, env_json,
       auto_deploy, webhook_secret, deploy_path, created_at, updated_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const updateStmt = db.prepare(`
+    UPDATE git_apps SET
+      name = ?, node_id = ?, repo_url = ?, branch = ?,
+      commit_hash = ?, commit_message = ?, commit_author = ?,
+      install_command = ?, build_command = ?, start_script = ?,
+      exec_mode = ?, instances = ?, env_json = ?,
+      auto_deploy = ?, deploy_path = ?, updated_at = ?
+    WHERE id = ?
   `);
 
   const deleteStmt = db.prepare('DELETE FROM git_apps WHERE id = ?');
@@ -195,16 +205,6 @@ export const createGitAppsRepo = (deps: GitAppsRepoDeps): GitAppsRepo => {
 
       const merged = { ...existing.value, ...updates, updatedAt: Date.now() };
       const envJson = merged.env ? JSON.stringify(merged.env) : null;
-
-      const updateStmt = db.prepare(`
-        UPDATE git_apps SET
-          name = ?, node_id = ?, repo_url = ?, branch = ?,
-          commit_hash = ?, commit_message = ?, commit_author = ?,
-          install_command = ?, build_command = ?, start_script = ?,
-          exec_mode = ?, instances = ?, env_json = ?,
-          auto_deploy = ?, deploy_path = ?, updated_at = ?
-        WHERE id = ?
-      `);
 
       updateStmt.run(
         merged.name,

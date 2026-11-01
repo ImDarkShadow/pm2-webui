@@ -1,4 +1,4 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import { Session, SessionInfo, Result, ok, err, createAppError } from '@pm2-webui/shared';
 
 export interface SessionsRepoDeps {
@@ -8,10 +8,9 @@ export interface SessionsRepoDeps {
 export interface SessionsRepo {
   readonly create: (session: Session) => Result<Session>;
   readonly findById: (id: string) => Result<Session | null>;
-  readonly findByRefreshTokenHash: (hash: string) => Result<Session | null>;
   readonly listByUser: (userId: string) => Result<readonly SessionInfo[]>;
-  readonly touchActivity: (id: string) => Result<void>;
-  readonly revoke: (id: string) => Result<void>;
+  readonly revoke: (id: string, userId?: string) => Result<void>;
+  readonly revokeIfActive: (id: string) => Result<boolean>;
   readonly revokeFamily: (familyId: string) => Result<void>;
   readonly revokeAllForUserExcept: (userId: string, exceptSessionId?: string) => Result<void>;
   readonly cleanExpired: () => Result<number>;
@@ -35,14 +34,6 @@ export const createSessionsRepo = (deps: SessionsRepoDeps): SessionsRepo => {
     WHERE id = ?
   `);
 
-  const findByHashStmt = db.prepare(`
-    SELECT id, user_id as userId, family_id as familyId, refresh_token_hash as refreshTokenHash,
-           ip_address as ipAddress, user_agent as userAgent, created_at as createdAt,
-           last_active_at as lastActiveAt, expires_at as expiresAt, revoked_at as revokedAt
-    FROM sessions
-    WHERE refresh_token_hash = ?
-  `);
-
   const listByUserStmt = db.prepare(`
     SELECT id, user_id as userId, ip_address as ipAddress, user_agent as userAgent,
            created_at as createdAt, last_active_at as lastActiveAt, expires_at as expiresAt
@@ -51,11 +42,13 @@ export const createSessionsRepo = (deps: SessionsRepoDeps): SessionsRepo => {
     ORDER BY last_active_at DESC
   `);
 
-  const touchActivityStmt = db.prepare(`
-    UPDATE sessions SET last_active_at = ? WHERE id = ?
-  `);
-
   const revokeStmt = db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ?');
+  const revokeByUserStmt = db.prepare(
+    'UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ?',
+  );
+  const revokeIfActiveStmt = db.prepare(
+    'UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL',
+  );
   const revokeFamilyStmt = db.prepare(
     'UPDATE sessions SET revoked_at = ? WHERE family_id = ? AND revoked_at IS NULL',
   );
@@ -115,17 +108,6 @@ export const createSessionsRepo = (deps: SessionsRepoDeps): SessionsRepo => {
     }
   };
 
-  const findByRefreshTokenHash = (hash: string): Result<Session | null> => {
-    try {
-      const row = findByHashStmt.get(hash);
-      return ok(mapRow(row));
-    } catch (error) {
-      return err(
-        createAppError('INTERNAL_ERROR', 'Failed to find session by hash', undefined, error),
-      );
-    }
-  };
-
   const listByUser = (userId: string): Result<readonly SessionInfo[]> => {
     try {
       const rows = listByUserStmt.all(userId, Date.now()) as any[];
@@ -147,21 +129,23 @@ export const createSessionsRepo = (deps: SessionsRepoDeps): SessionsRepo => {
     }
   };
 
-  const touchActivity = (id: string): Result<void> => {
+  const revoke = (id: string, userId?: string): Result<void> => {
     try {
-      touchActivityStmt.run(Date.now(), id);
+      if (userId) {
+        revokeByUserStmt.run(Date.now(), id, userId);
+      } else {
+        revokeStmt.run(Date.now(), id);
+      }
       return ok(undefined);
     } catch (error) {
-      return err(
-        createAppError('INTERNAL_ERROR', 'Failed to touch session activity', undefined, error),
-      );
+      return err(createAppError('INTERNAL_ERROR', 'Failed to revoke session', undefined, error));
     }
   };
 
-  const revoke = (id: string): Result<void> => {
+  const revokeIfActive = (id: string): Result<boolean> => {
     try {
-      revokeStmt.run(Date.now(), id);
-      return ok(undefined);
+      const info = revokeIfActiveStmt.run(Date.now(), id);
+      return ok(info.changes > 0);
     } catch (error) {
       return err(createAppError('INTERNAL_ERROR', 'Failed to revoke session', undefined, error));
     }
@@ -192,7 +176,7 @@ export const createSessionsRepo = (deps: SessionsRepoDeps): SessionsRepo => {
   const cleanExpired = (): Result<number> => {
     try {
       const info = cleanExpiredStmt.run(Date.now());
-      return ok(info.changes);
+      return ok(Number(info.changes));
     } catch (error) {
       return err(
         createAppError('INTERNAL_ERROR', 'Failed to clean expired sessions', undefined, error),
@@ -203,10 +187,9 @@ export const createSessionsRepo = (deps: SessionsRepoDeps): SessionsRepo => {
   return {
     create,
     findById,
-    findByRefreshTokenHash,
     listByUser,
-    touchActivity,
     revoke,
+    revokeIfActive,
     revokeFamily,
     revokeAllForUserExcept,
     cleanExpired,

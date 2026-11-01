@@ -1,4 +1,4 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
 import { User, Result, ok, err, createAppError } from '@pm2-webui/shared';
 
 export interface UsersRepoDeps {
@@ -33,6 +33,8 @@ export interface UsersRepo {
     newPasswordHash: string,
     mustChangePassword?: boolean,
   ) => Result<void>;
+  readonly updateRole: (userId: string, roleId: string) => Result<void>;
+  readonly deleteUser: (userId: string) => Result<void>;
   readonly list: () => Result<readonly User[]>;
   readonly count: () => Result<number>;
   readonly set2FA: (userId: string, enabled: boolean, secretEnc?: string) => Result<void>;
@@ -99,6 +101,12 @@ export const createUsersRepo = (deps: UsersRepoDeps): UsersRepo => {
       updated_at = ?
     WHERE id = ?
   `);
+
+  const updateRoleStmt = db.prepare(`
+    UPDATE users SET role_id = ?, updated_at = ? WHERE id = ?
+  `);
+
+  const deleteUserStmt = db.prepare('DELETE FROM users WHERE id = ?');
 
   const listUsersStmt = db.prepare(`
     SELECT u.id, u.username, u.email, u.role_id as roleId,
@@ -257,6 +265,24 @@ export const createUsersRepo = (deps: UsersRepoDeps): UsersRepo => {
     }
   };
 
+  const updateRole = (userId: string, roleId: string): Result<void> => {
+    try {
+      updateRoleStmt.run(roleId, Date.now(), userId);
+      return ok(undefined);
+    } catch (error) {
+      return err(createAppError('INTERNAL_ERROR', 'Failed to update user role', undefined, error));
+    }
+  };
+
+  const deleteUser = (userId: string): Result<void> => {
+    try {
+      deleteUserStmt.run(userId);
+      return ok(undefined);
+    } catch (error) {
+      return err(createAppError('INTERNAL_ERROR', 'Failed to delete user', undefined, error));
+    }
+  };
+
   const list = (): Result<readonly User[]> => {
     try {
       const rows = listUsersStmt.all();
@@ -348,6 +374,8 @@ export const createUsersRepo = (deps: UsersRepoDeps): UsersRepo => {
     findByEmail,
     create,
     updatePassword,
+    updateRole,
+    deleteUser,
     list,
     count,
     set2FA,

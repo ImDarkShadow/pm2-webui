@@ -29,7 +29,7 @@ export interface SessionService {
     userId: string,
     currentSessionId?: string,
   ) => Result<readonly SessionInfo[]>;
-  readonly revokeSession: (sessionId: string) => Result<void>;
+  readonly revokeSession: (sessionId: string, userId?: string) => Result<void>;
   readonly revokeAllOtherSessions: (userId: string, currentSessionId?: string) => Result<void>;
   readonly cleanExpiredSessions: () => Result<number>;
 }
@@ -111,9 +111,11 @@ export const createSessionService = (deps: SessionServiceDeps): SessionService =
       );
     }
 
-    // 2. Validate token hash
+    // 2. Validate token hash in constant time
     const expectedHash = hashToken(rawToken);
-    if (session.refreshTokenHash !== expectedHash) {
+    const actualBuf = Buffer.from(session.refreshTokenHash, 'utf8');
+    const expectedBuf = Buffer.from(expectedHash, 'utf8');
+    if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
       // Possible token theft / forgery -> revoke family
       if (session.familyId) {
         sessionsRepo.revokeFamily(session.familyId);
@@ -121,8 +123,19 @@ export const createSessionService = (deps: SessionServiceDeps): SessionService =
       return err(createAppError('UNAUTHORIZED', 'Invalid refresh token. Session family revoked.'));
     }
 
-    // 3. Revoke current session (it was used)
-    sessionsRepo.revoke(session.id);
+    // 3. Atomically revoke current session (prevents concurrent double-rotation)
+    const revokeRes = sessionsRepo.revokeIfActive(session.id);
+    if (!revokeRes.ok || !revokeRes.value) {
+      if (session.familyId) {
+        sessionsRepo.revokeFamily(session.familyId);
+      }
+      return err(
+        createAppError(
+          'UNAUTHORIZED',
+          'Security Alert: Revoked or expired refresh token reused. All sessions in this family have been terminated.',
+        ),
+      );
+    }
 
     // 4. Issue a new session within the SAME family (Family Rotation)
     const newSessionId = crypto.randomUUID();
@@ -169,8 +182,8 @@ export const createSessionService = (deps: SessionServiceDeps): SessionService =
     return ok(mapped);
   };
 
-  const revokeSession = (sessionId: string): Result<void> => {
-    return sessionsRepo.revoke(sessionId);
+  const revokeSession = (sessionId: string, userId?: string): Result<void> => {
+    return sessionsRepo.revoke(sessionId, userId);
   };
 
   const revokeAllOtherSessions = (userId: string, currentSessionId?: string): Result<void> => {

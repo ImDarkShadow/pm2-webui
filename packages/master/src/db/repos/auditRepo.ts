@@ -1,5 +1,5 @@
-import { Database as SQLiteDatabase } from 'better-sqlite3';
-import { AuditLog, Result, ok, err, createAppError } from '@pm2-webui/shared';
+import { DatabaseSync as SQLiteDatabase } from 'node:sqlite';
+import { AuditLog, Result, ok, err, createAppError, SQLInputValue } from '@pm2-webui/shared';
 
 export interface AuditRepoDeps {
   readonly db: SQLiteDatabase;
@@ -75,12 +75,16 @@ export const createAuditRepo = (deps: AuditRepoDeps): AuditRepo => {
 
   const list = (filter?: AuditListFilter): Result<{ logs: readonly AuditLog[]; total: number }> => {
     try {
-      const page = Math.max(1, filter?.page ?? 1);
-      const limit = Math.min(500, Math.max(1, filter?.limit ?? 50));
+      const rawPage = Number(filter?.page ?? 1);
+      const rawLimit = Number(filter?.limit ?? 50);
+      const page = Number.isFinite(rawPage) ? Math.max(1, Math.floor(rawPage)) : 1;
+      const limit = Number.isFinite(rawLimit)
+        ? Math.min(500, Math.max(1, Math.floor(rawLimit)))
+        : 50;
       const offset = (page - 1) * limit;
 
       const whereClauses: string[] = [];
-      const params: unknown[] = [];
+      const params: SQLInputValue[] = [];
 
       if (filter?.userId) {
         whereClauses.push('user_id = ?');
@@ -114,7 +118,7 @@ export const createAuditRepo = (deps: AuditRepoDeps): AuditRepo => {
         LIMIT ? OFFSET ?
       `);
 
-      const rows = selectStmt.all(...params, limit, offset) as AuditLog[];
+      const rows = selectStmt.all(...params, limit, offset) as unknown as AuditLog[];
 
       return ok({
         logs: rows,

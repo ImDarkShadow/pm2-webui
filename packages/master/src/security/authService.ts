@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import * as argon2 from '@node-rs/argon2';
+import { promisify } from 'node:util';
 import {
   User,
   RoleName,
@@ -81,6 +81,7 @@ export interface AuthService {
     currentPassword: string,
     newPassword: string,
     ipAddress: string,
+    currentSessionId?: string,
   ) => Promise<Result<User>>;
   readonly verifyAccessToken: (token: string) => Result<JwtUserPayload>;
   readonly issueDelegationTokenForNode: (
@@ -102,18 +103,23 @@ export const createAuthService = (deps: AuthServiceDeps): AuthService => {
     logger,
   } = deps;
 
+  const scryptAsync = promisify(crypto.scrypt);
+
   const hashPassword = async (password: string): Promise<string> => {
-    return argon2.hash(password, {
-      memoryCost: 19456,
-      timeCost: 2,
-      outputLen: 32,
-      parallelism: 1,
-    });
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = (await scryptAsync(password, salt, 64)) as Buffer;
+    return `scrypt$${salt}$${derived.toString('hex')}`;
   };
 
   const verifyPassword = async (hash: string, password: string): Promise<boolean> => {
     try {
-      return await argon2.verify(hash, password);
+      const parts = hash.split('$');
+      if (parts.length !== 3 || parts[0] !== 'scrypt' || !parts[1] || !parts[2]) {
+        return false;
+      }
+      const derived = (await scryptAsync(password, parts[1], 64)) as Buffer;
+      const expected = Buffer.from(parts[2], 'hex');
+      return derived.length === expected.length && crypto.timingSafeEqual(derived, expected);
     } catch {
       return false;
     }
@@ -144,18 +150,25 @@ export const createAuthService = (deps: AuthServiceDeps): AuthService => {
       }
 
       const [headerB64, payloadB64, sigB64] = parts;
+      const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+      if (header?.alg !== 'HS256') {
+        return err(createAppError('UNAUTHORIZED', 'Unsupported token algorithm'));
+      }
+
       const expectedSig = crypto
         .createHmac('sha256', jwtSecret)
         .update(`${headerB64}.${payloadB64}`)
         .digest('base64url');
 
-      if (sigB64 !== expectedSig) {
+      const sigBuf = Buffer.from(sigB64, 'utf8');
+      const expBuf = Buffer.from(expectedSig, 'utf8');
+      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
         return err(createAppError('UNAUTHORIZED', 'Invalid token signature'));
       }
 
       const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
       const now = Math.floor(Date.now() / 1000);
-      if (payload.exp && payload.exp < now) {
+      if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp < now) {
         return err(createAppError('UNAUTHORIZED', 'Token has expired'));
       }
 
@@ -348,6 +361,11 @@ export const createAuthService = (deps: AuthServiceDeps): AuthService => {
 
     const userWithHash = userRes.value;
 
+    const lockout = lockoutService.checkLockout(ipAddress, userWithHash.username);
+    if (lockout.isLocked) {
+      return err(createAppError('FORBIDDEN', lockout.reason || 'Account temporarily locked'));
+    }
+
     // 2. Verify Code via TwoFactorService
     const verifyRes = await twoFactorService.verifyCodeOrRecovery(userId, codeOrRecovery);
     if (!verifyRes.ok || verifyRes.value !== true) {
@@ -449,6 +467,7 @@ export const createAuthService = (deps: AuthServiceDeps): AuthService => {
     currentPassword: string,
     newPassword: string,
     ipAddress: string,
+    currentSessionId?: string,
   ): Promise<Result<User>> => {
     const userRes = usersRepo.findById(userId);
     if (!userRes.ok || !userRes.value) {
@@ -482,6 +501,9 @@ export const createAuthService = (deps: AuthServiceDeps): AuthService => {
     const updateRes = usersRepo.updatePassword(userId, newPasswordHash, false);
     if (!updateRes.ok) return updateRes as any;
 
+    // Revoke other active sessions after password change
+    sessionService.revokeAllOtherSessions(userId, currentSessionId);
+
     securityAuditService.logEvent({
       event: 'user:password_changed',
       userId: userWithHash.id,
@@ -507,7 +529,7 @@ export const createAuthService = (deps: AuthServiceDeps): AuthService => {
   };
 
   const logout = (sessionId: string, userId?: string, ipAddress?: string): Result<void> => {
-    const revokeRes = sessionService.revokeSession(sessionId);
+    const revokeRes = sessionService.revokeSession(sessionId, userId);
     if (revokeRes.ok) {
       securityAuditService.logEvent({
         event: 'auth:logout',
