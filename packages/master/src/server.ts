@@ -4,6 +4,7 @@ import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
+import cookie from '@fastify/cookie';
 import fs from 'node:fs';
 import { registerApiRoutes, ApiRoutesDeps } from './api/index.js';
 
@@ -11,6 +12,10 @@ export interface MasterServerOptions extends ApiRoutesDeps {
   readonly port?: number;
   readonly host?: string;
   readonly webDistPath?: string;
+  readonly tls?: {
+    readonly cert: string | Buffer;
+    readonly key: string | Buffer;
+  };
 }
 
 export interface MasterServer {
@@ -20,12 +25,22 @@ export interface MasterServer {
 }
 
 export const createMasterServer = async (options: MasterServerOptions): Promise<MasterServer> => {
-  const { port = 3005, host = '0.0.0.0', webDistPath, ...apiDeps } = options;
+  const { port = 3005, host = '0.0.0.0', webDistPath, tls, ...apiDeps } = options;
 
-  const app = fastify({
-    logger: true,
-    disableRequestLogging: false,
-  });
+  const certPath = process.env.SSL_CERT_PATH;
+  const keyPath = process.env.SSL_KEY_PATH;
+  const httpsConfig =
+    tls ||
+    (certPath && keyPath && fs.existsSync(certPath) && fs.existsSync(keyPath)
+      ? { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) }
+      : undefined);
+
+  const trustProxy = process.env.TRUST_PROXY === 'true' || process.env.TRUST_PROXY === '1';
+  const app = (
+    httpsConfig
+      ? fastify({ logger: true, trustProxy, https: httpsConfig })
+      : fastify({ logger: true, trustProxy })
+  ) as unknown as FastifyInstance;
 
   // Gracefully handle application/json with empty or whitespace bodies
   app.addContentTypeParser(
@@ -46,11 +61,17 @@ export const createMasterServer = async (options: MasterServerOptions): Promise<
     },
   );
 
-  // Security & Performance Plugins
+  // Security & Performance Plugins (default to same-origin when CORS_ORIGIN is unset)
+  const corsOriginEnv = process.env.CORS_ORIGIN?.trim();
+  const corsOrigin = corsOriginEnv
+    ? corsOriginEnv.split(',').map((o) => o.trim()).filter(Boolean)
+    : false;
   await app.register(cors, {
-    origin: true,
+    origin: corsOrigin,
     credentials: true,
   });
+
+  await app.register(cookie);
 
   await app.register(helmet, {
     contentSecurityPolicy: false, // Vite React SPA in dev/prod
@@ -63,10 +84,26 @@ export const createMasterServer = async (options: MasterServerOptions): Promise<
 
   await app.register(websocket);
 
+  // Global Error Handler (Standardized error response, masks internal errors in production)
+  app.setErrorHandler((error: any, request, reply) => {
+    request.log.error(error);
+    const statusCode =
+      typeof error.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 600
+        ? error.statusCode
+        : 500;
+    reply.status(statusCode).send({
+      code: error.code || (statusCode === 500 ? 'INTERNAL_ERROR' : 'BAD_REQUEST'),
+      message:
+        statusCode === 500 && process.env.NODE_ENV === 'production'
+          ? 'An unexpected internal server error occurred'
+          : error.message || 'An error occurred',
+    });
+  });
+
   // Register all API routes & WebSocket gateway
   await registerApiRoutes(app, apiDeps);
 
-  // Serve static UI bundle if webDistPath exists
+  // Serve static UI bundle if webDistPath exists with SPA fallback for react-router
   if (webDistPath && fs.existsSync(webDistPath)) {
     await app.register(fastifyStatic, {
       root: webDistPath,
@@ -74,10 +111,10 @@ export const createMasterServer = async (options: MasterServerOptions): Promise<
     });
 
     app.setNotFoundHandler((req, reply) => {
-      if (req.url.startsWith('/api') || req.url.startsWith('/ws')) {
-        reply.status(404).send({ code: 'NOT_FOUND', message: 'API route not found' });
-      } else {
+      if (req.raw.method === 'GET' && !req.url.startsWith('/api') && !req.url.startsWith('/ws')) {
         reply.sendFile('index.html');
+      } else {
+        reply.status(404).send({ code: 'NOT_FOUND', message: 'Resource not found' });
       }
     });
   }

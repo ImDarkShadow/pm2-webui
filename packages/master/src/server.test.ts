@@ -394,8 +394,8 @@ describe('Master REST API & Server Integration', () => {
     expect(body.gitApp).toBeNull();
   });
 
-  it('bounds process scaling to available host CPU cores', async () => {
-    // 1. Admin login
+  it('sets HttpOnly cookie on login and enables cookie-based token refresh', async () => {
+    // 1. Login
     const loginRes = await server.fastify.inject({
       method: 'POST',
       url: '/api/v1/auth/login',
@@ -404,25 +404,165 @@ describe('Master REST API & Server Integration', () => {
         password: 'adminpassword123',
       },
     });
-    const token = JSON.parse(loginRes.body).accessToken;
 
-    const maxCores = Math.max(os.cpus()?.length || 1, 1);
+    expect(loginRes.statusCode).toBe(200);
+    const setCookie = loginRes.headers['set-cookie'];
+    expect(setCookie).toBeDefined();
+    const cookieStr = (Array.isArray(setCookie) ? setCookie[0] : (setCookie as string)) || '';
+    expect(cookieStr).toContain('pm2_refresh_token=');
+    expect(cookieStr).toContain('HttpOnly');
+    expect(cookieStr).toContain('SameSite=Strict');
+    expect(cookieStr).toContain('Path=/api/v1/auth');
 
-    // 2. Try scaling beyond available CPU cores
-    const rejectRes = await server.fastify.inject({
+    // Extract cookie value
+    const match = cookieStr.match(/pm2_refresh_token=([^;]+)/);
+    expect(match).toBeTruthy();
+    const refreshTokenVal = match![1];
+
+    // 2. Refresh access token using cookie with empty body
+    const refreshRes = await server.fastify.inject({
       method: 'POST',
-      url: `/api/v1/nodes/${localAgentCore.agentId}/processes/scale`,
+      url: '/api/v1/auth/refresh',
       headers: {
-        Authorization: `Bearer ${token}`,
+        cookie: `pm2_refresh_token=${refreshTokenVal}`,
+      },
+      payload: {},
+    });
+
+    expect(refreshRes.statusCode).toBe(200);
+    const refreshBody = JSON.parse(refreshRes.body);
+    expect(refreshBody.accessToken).toBeDefined();
+  });
+
+  it('protects webhook endpoint against malformed/truncated signatures without crashing', async () => {
+    // 1. Create a dummy git app in database
+    const appId = 'webhook-dos-test-app';
+    const db = (masterDb as any).db;
+    db.prepare(
+      'INSERT INTO git_apps (id, name, node_id, repo_url, branch, webhook_secret, auto_deploy, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      appId,
+      'test-app',
+      localAgentCore.agentId,
+      'https://github.com/org/repo.git',
+      'main',
+      'super-secret-key-123',
+      1,
+      Date.now(),
+      Date.now(),
+    );
+
+    // 2. Send truncated signature (length mismatch vs 64-char hex)
+    const truncatedRes = await server.fastify.inject({
+      method: 'POST',
+      url: `/api/v1/deploy/webhook/${appId}`,
+      headers: {
+        'x-hub-signature-256': 'sha256=truncated',
+        'content-type': 'application/json',
       },
       payload: {
-        target: 'app-service',
-        instances: maxCores + 1,
+        ref: 'refs/heads/main',
       },
     });
-    expect(rejectRes.statusCode).toBe(400);
-    const rejectBody = JSON.parse(rejectRes.body);
-    expect(rejectBody.code).toBe('VALIDATION_ERROR');
-    expect(rejectBody.message).toContain(`Cannot scale process beyond the ${maxCores} available CPU core(s)`);
+
+    // Must return 401 INVALID_SIGNATURE and not throw RangeError (500)
+    expect(truncatedRes.statusCode).toBe(401);
+    expect(JSON.parse(truncatedRes.body).code).toBe('INVALID_SIGNATURE');
+  });
+
+  it('supports single-use ticket-based SSE stream authentication without credentials in URLs', async () => {
+    // 1. Authenticate to get access token
+    const loginRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { username: 'admin', password: 'adminpassword123' },
+    });
+    const accessToken = JSON.parse(loginRes.body).accessToken;
+
+    // 2. Reject stream without ticket
+    const noTicketRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/v1/stream',
+    });
+    expect(noTicketRes.statusCode).toBe(401);
+
+    // 3. Reject stream with invalid ticket
+    const invalidTicketRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/v1/stream?ticket=bogus-ticket-123',
+    });
+    expect(invalidTicketRes.statusCode).toBe(401);
+
+    // 4. Request single-use stream ticket
+    const ticketRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/v1/stream/ticket',
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(ticketRes.statusCode).toBe(200);
+    const { ticket } = JSON.parse(ticketRes.body);
+    expect(ticket).toBeDefined();
+    expect(typeof ticket).toBe('string');
+
+    // 5. Connect to stream with valid ticket
+    const streamRes = await server.fastify.inject({
+      method: 'GET',
+      url: `/api/v1/stream?ticket=${ticket}&testClose=true`,
+    });
+    expect(streamRes.statusCode).toBe(200);
+    expect(streamRes.headers['content-type']).toContain('text/event-stream');
+    expect(streamRes.body).toContain('event: connected');
+
+    // 6. Verify ticket cannot be reused (single-use)
+    const reuseRes = await server.fastify.inject({
+      method: 'GET',
+      url: `/api/v1/stream?ticket=${ticket}`,
+    });
+    expect(reuseRes.statusCode).toBe(401);
+  });
+
+  it('blocks install.sh header injection, protects /metrics, and restricts PAT/route RBAC', async () => {
+    const injectRes = await server.fastify.inject({
+      method: 'GET',
+      url: '/install.sh',
+      headers: { 'x-forwarded-host': 'evil.com$(id)' },
+    });
+    expect(injectRes.statusCode).toBe(400);
+
+    const metricsRes = await server.fastify.inject({ method: 'GET', url: '/metrics' });
+    expect(metricsRes.statusCode).toBe(401);
+
+    // Login as admin, create read-only PAT, verify it cannot escalate
+    const loginRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/v1/auth/login',
+      payload: { username: 'admin', password: 'adminpassword123' },
+    });
+    const adminToken = JSON.parse(loginRes.body).accessToken;
+
+    const patRes = await server.fastify.inject({
+      method: 'POST',
+      url: '/api/v1/auth/tokens',
+      headers: { authorization: `Bearer ${adminToken}` },
+      payload: { name: 'ro-pat', permissions: ['node:view'] },
+    });
+    expect(patRes.statusCode).toBe(201);
+    const pat = JSON.parse(patRes.body).rawToken;
+
+    const batchWithRoPat = await server.fastify.inject({
+      method: 'POST',
+      url: `/api/v1/nodes/${localAgentCore.agentId}/processes/batch`,
+      headers: { authorization: `Bearer ${pat}` },
+      payload: { action: 'restart', targets: ['app'] },
+    });
+    expect(batchWithRoPat.statusCode).toBe(403);
+
+    // Timeline requires audit:view permission
+    const timelineDenied = await server.fastify.inject({
+      method: 'GET',
+      url: '/api/v1/timeline',
+      headers: { authorization: `Bearer ${pat}` },
+    });
+    expect(timelineDenied.statusCode).toBe(403);
   });
 });

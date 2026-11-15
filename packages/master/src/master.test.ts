@@ -267,4 +267,44 @@ describe('Master Backend & Persistent Storage Integration', () => {
       }
     }
   });
+
+  it('pins registered node publicKey against reconnect impersonation', () => {
+    masterDb.runMigrations();
+    const nodesRepo = createNodesRepo({ db: masterDb.db });
+    const auditRepo = createAuditRepo({ db: masterDb.db });
+    const masterKeyPair = generateEd25519KeyPair();
+    const registry = createNodeRegistry({ nodesRepo, auditRepo, masterKeyPair });
+
+    const realKey = generateEd25519KeyPair();
+    const attackerKey = generateEd25519KeyPair();
+    const agentId = 'pinned-agent-1';
+
+    const init1 = registry.initiateHandshake({
+      agentId,
+      publicKey: realKey.publicKey,
+      hostname: 'worker-1',
+      version: '1.0.0',
+      port: 4321,
+    });
+    expect(init1.ok).toBe(true);
+
+    // Attacker tries to reconnect with same agentId but different publicKey
+    const init2 = registry.initiateHandshake({
+      agentId,
+      publicKey: attackerKey.publicKey,
+      hostname: 'worker-1',
+      version: '1.0.0',
+      port: 4321,
+    });
+    expect(init2.ok).toBe(true);
+    if (init2.ok) {
+      const ts = Date.now();
+      const sig = signData(`${init2.value.challenge}:${ts}`, attackerKey.privateKey);
+      expect(sig.ok).toBe(true);
+      if (sig.ok) {
+        const res = registry.verifyHandshakeResponse({ agentId, signature: sig.value, timestamp: ts });
+        expect(res.ok).toBe(false);
+      }
+    }
+  });
 });

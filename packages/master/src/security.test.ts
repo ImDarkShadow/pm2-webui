@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import Database from 'better-sqlite3';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { DatabaseSync as Database } from 'node:sqlite';
 import { generateEd25519KeyPair } from '@pm2-webui/shared';
 import {
   MASTER_INIT_SQL,
@@ -327,6 +327,131 @@ describe('Security services', () => {
       if (newLogin.ok && !newLogin.value.requires2FA) {
         expect(newLogin.value.user.mustChangePassword).toBe(false);
       }
+    });
+
+    it('enforces lockout on 2FA verification brute-force and rejects un-setup 2FA enable', async () => {
+      const { generateTotpCode, generateTotpSecret } = await import('@pm2-webui/shared');
+      const userId = usersRepo.findByUsername('admin').value.id;
+
+      // Un-setup secret must be rejected
+      const bogusSecret = generateTotpSecret();
+      const bogusEnable = await twoFactorService.enable(userId, bogusSecret, generateTotpCode(bogusSecret), ['AAAA-BBBB-CCCC']);
+      expect(bogusEnable.ok).toBe(false);
+
+      // Legit setup
+      const setup = twoFactorService.generateSetup(userId, 'admin').value;
+      await twoFactorService.enable(userId, setup.secret, generateTotpCode(setup.secret), setup.recoveryCodes);
+
+      const login = await authService.login('admin', 'password123', '10.0.0.50');
+      expect(login.ok && login.value.requires2FA).toBe(true);
+      if (login.ok && login.value.requires2FA) {
+        for (let i = 0; i < 3; i++) {
+          await authService.verify2FALogin(login.value.tempToken, '000000', '10.0.0.50');
+        }
+        const lockedRes = await authService.verify2FALogin(login.value.tempToken, generateTotpCode(setup.secret), '10.0.0.50');
+        expect(lockedRes.ok).toBe(false);
+        if (!lockedRes.ok) expect(lockedRes.error.code).toBe('FORBIDDEN');
+      }
+    });
+
+    it('blocks bracketed IPv6 and IPv4-mapped loopback SSRF webhooks', async () => {
+      const { createNotificationEngine } = await import('./notifications/index.js');
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('ok'));
+      try {
+        const mockSettingsRepo = {
+          getGlobalSettings: () => ({
+            ok: true as const,
+            value: {
+              logRetentionDays: 7,
+              metricsRetentionDays: 30,
+              logCompressionThresholdMb: 10,
+              alertWebhooks: [
+                { url: 'http://[::1]:3005/hook', type: 'generic' as const, events: ['crash' as const] },
+                { url: 'http://[::ffff:127.0.0.1]:3005/hook', type: 'generic' as const, events: ['crash' as const] },
+                { url: 'http://[::ffff:7f00:1]/hook', type: 'generic' as const, events: ['crash' as const] },
+              ],
+            },
+          }),
+          updateGlobalSettings: () => ({ ok: true as const, value: {} as any }),
+        };
+        const engine = createNotificationEngine({ settingsRepo: mockSettingsRepo as any });
+        await engine.dispatchAlert({
+          event: 'crash',
+          title: 'Crash',
+          message: 'Test',
+          timestamp: Date.now(),
+        });
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+
+    it('does not mutate existing pending node metadata or auto-approve before signature verification', async () => {
+      const { createNodesRepo } = await import('./db/repos/nodesRepo.js');
+      const { createNodeRegistry } = await import('./registry/index.js');
+      const { generateEd25519KeyPair } = await import('@pm2-webui/shared');
+
+      const nodesRepo = createNodesRepo({ db });
+      const origKeys = generateEd25519KeyPair();
+      const attackerKeys = generateEd25519KeyPair();
+      const masterKeys = generateEd25519KeyPair();
+
+      nodesRepo.create({
+        id: 'pending-node-1',
+        hostname: 'original-host',
+        ipAddress: '10.0.0.10',
+        port: 4321,
+        publicKey: origKeys.publicKey,
+        connectivityMode: 'relay',
+        status: 'pending',
+        version: '1.0.0',
+        enrolledAt: Date.now(),
+        lastSeenAt: Date.now(),
+      });
+
+      const registry = createNodeRegistry({
+        nodesRepo,
+        auditRepo,
+        masterKeyPair: masterKeys,
+        joinToken: 'cluster-secret',
+      });
+
+      // Attacker presents valid joinToken + spoofed hostname & key without valid signature
+      registry.initiateHandshake({
+        agentId: 'pending-node-1',
+        publicKey: attackerKeys.publicKey,
+        hostname: 'hijacked-host',
+        ipAddress: '10.0.0.99',
+        port: 9999,
+        version: '9.9.9',
+        joinToken: 'cluster-secret',
+      });
+
+      const after = nodesRepo.findById('pending-node-1');
+      expect(after.ok && after.value?.status).toBe('pending');
+      expect(after.ok && after.value?.hostname).toBe('original-host');
+      expect(after.ok && after.value?.publicKey).toBe(origKeys.publicKey);
+    });
+
+    it('resets failure count after lockout duration expires', async () => {
+      const shortLockout = createLockoutService({
+        usersRepo,
+        maxAttempts: 2,
+        lockoutDurationMs: 25,
+      });
+      await shortLockout.recordFailure('203.0.113.10');
+      await shortLockout.recordFailure('203.0.113.10');
+      // Wait for IP tracker threshold (2 * 3 = 6)
+      for (let i = 0; i < 4; i++) {
+        await shortLockout.recordFailure('203.0.113.10');
+      }
+      expect(shortLockout.checkLockout('203.0.113.10').isLocked).toBe(true);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(shortLockout.checkLockout('203.0.113.10').isLocked).toBe(false);
+      // Single failure after expiry must not immediately re-lock
+      await shortLockout.recordFailure('203.0.113.10');
+      expect(shortLockout.checkLockout('203.0.113.10').isLocked).toBe(false);
     });
   });
 });

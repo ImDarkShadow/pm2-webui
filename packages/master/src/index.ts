@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -27,6 +28,7 @@ import {
 import { createNodeRegistry } from './registry/index.js';
 import { createRelayProxyEngine } from './relay/index.js';
 import { createNotificationEngine } from './notifications/index.js';
+import { createSSEBroadcastManager } from './observability/sseManager.js';
 import { createMasterServer } from './server.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,16 +39,32 @@ export const startMasterNode = async () => {
     process.env.MASTER_DATA_DIR || path.join(os.homedir(), '.pm2-webui', 'master');
   const masterDbPath = path.join(masterDataDir, 'master.db');
   const port = Number(process.env.PORT || 3005);
-  const jwtSecret = process.env.JWT_SECRET || 'pm2-cluster-jwt-super-secret-key-32-chars';
+
+  const secretsPath = path.join(masterDataDir, '.master-secrets.json');
+  let persistedSecrets: { jwtSecret?: string; masterKeyPair?: ReturnType<typeof generateEd25519KeyPair> } = {};
+  if (fs.existsSync(secretsPath)) {
+    try {
+      persistedSecrets = JSON.parse(fs.readFileSync(secretsPath, 'utf8'));
+    } catch {
+      persistedSecrets = {};
+    }
+  }
+  const jwtSecret =
+    process.env.JWT_SECRET || persistedSecrets.jwtSecret || crypto.randomBytes(32).toString('hex');
+  const masterKeyPair = persistedSecrets.masterKeyPair || generateEd25519KeyPair();
+  if (!persistedSecrets.jwtSecret || !persistedSecrets.masterKeyPair) {
+    fs.mkdirSync(masterDataDir, { recursive: true });
+    fs.writeFileSync(
+      secretsPath,
+      JSON.stringify({ jwtSecret, masterKeyPair }),
+      { mode: 0o600 },
+    );
+  }
 
   console.log('🚀 Initializing PM2 Web UI Master...');
 
-  // 1. Initialize Master SQLite DB & Migrations
+  // 1. Initialize Master SQLite DB (migrations run automatically inside createMasterDatabase)
   const masterDb = createMasterDatabase({ dbPath: masterDbPath, logger: console });
-  const migrationRes = masterDb.runMigrations();
-  if (!migrationRes.ok) {
-    console.error('Failed to run Master migrations:', migrationRes.error);
-  }
 
   // 2. Repositories
   const usersRepo = createUsersRepo({ db: masterDb.db });
@@ -56,11 +74,11 @@ export const startMasterNode = async () => {
   const sessionsRepo = createSessionsRepo({ db: masterDb.db });
   const gitAppsRepo = createGitAppsRepo({ db: masterDb.db });
   const deploymentsRepo = createDeploymentsRepo({ db: masterDb.db });
+  deploymentsRepo.failStaleBuilds();
   const recoveryCodesRepo = createRecoveryCodesRepo({ db: masterDb.db });
   const apiTokensRepo = createApiTokensRepo({ db: masterDb.db });
 
-  // 3. Master Key Pair
-  const masterKeyPair = generateEd25519KeyPair();
+  // 3. Master Key Pair (persisted above)
 
   // 4. Modular Security Services
   const securityAuditService = createSecurityAuditService({
@@ -123,10 +141,16 @@ export const startMasterNode = async () => {
     logger: console,
   });
 
+  const sseBroadcastManager = createSSEBroadcastManager();
+
   const relayProxy = createRelayProxyEngine({
     nodeRegistry,
     logger: console,
+    onMetricsFrame: (agentId, frame) => {
+      sseBroadcastManager.broadcast('metrics:tick', { nodeId: agentId, frame });
+    },
     onCrashEvent: (agentId, crash) => {
+      sseBroadcastManager.broadcast('process:crash', { nodeId: agentId, crash });
       notificationEngine.dispatchAlert({
         event: 'crash',
         title: `Process Crash: ${crash.processName} on ${agentId}`,
@@ -136,9 +160,13 @@ export const startMasterNode = async () => {
         timestamp: crash.crashedAt,
       }).catch((err) => console.error('Failed to dispatch crash alert:', err));
     },
+    onErrorTraceEvent: (agentId, trace) => {
+      sseBroadcastManager.broadcast('error:trace', { nodeId: agentId, trace });
+    },
   });
 
   // 7. Initialize local AgentCore (Master is also an Agent)
+  let localAgentId = 'master-node';
   const localAgentCore = createAgentCore({
     config: {
       hostname: 'master-node',
@@ -146,18 +174,26 @@ export const startMasterNode = async () => {
       dbPath: path.join(masterDataDir, 'agent.db'),
       logDir: path.join(masterDataDir, 'logs'),
     },
+    onMetricFrame: (frame) => {
+      sseBroadcastManager.broadcast('metrics:tick', { nodeId: localAgentId, frame });
+    },
+    onErrorTrace: (trace) => {
+      sseBroadcastManager.broadcast('error:trace', { nodeId: localAgentId, trace });
+    },
     onProcessCrash: (crash) => {
+      sseBroadcastManager.broadcast('process:crash', { nodeId: localAgentId, crash });
       notificationEngine.dispatchAlert({
         event: 'crash',
-        title: `Process Crash: ${crash.processName} on master-node`,
+        title: `Process Crash: ${crash.processName} on ${localAgentId}`,
         message: `Process ${crash.processName} (PID ${crash.pmId}) crashed with exit code ${crash.exitCode || 0}. Last log: ${crash.logsBefore?.slice(-1)[0]?.message || 'N/A'}`,
-        nodeId: 'master-node',
+        nodeId: localAgentId,
         processName: crash.processName,
         timestamp: crash.crashedAt,
       }).catch((err) => console.error('Failed to dispatch local crash alert:', err));
     },
     logger: console,
   });
+  localAgentId = localAgentCore.agentId;
 
   await localAgentCore.start();
 
@@ -203,15 +239,27 @@ export const startMasterNode = async () => {
     deploymentsRepo,
     localAgentCore,
     notificationEngine,
+    sseBroadcastManager,
     webDistPath,
   });
 
   const address = await server.start();
   console.log(`✅ Master Server listening at ${address}`);
 
+  // Periodically prune expired/revoked sessions
+  const sessionCleanupTimer = setInterval(() => {
+    sessionService.cleanExpiredSessions();
+  }, 60 * 60 * 1000);
+  sessionCleanupTimer.unref();
+
   // Graceful Shutdown
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log('🛑 Shutting down Master Server...');
+    clearInterval(sessionCleanupTimer);
+    relayProxy.stop();
     await server.stop();
     localAgentCore.stop();
     masterDb.close();
