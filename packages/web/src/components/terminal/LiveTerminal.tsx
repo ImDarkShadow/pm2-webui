@@ -1,6 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Terminal, Search, ArrowDown, Download, Trash2 } from 'lucide-react';
 import { api } from '../../api/client.js';
+import { usePageVisibility } from '../../hooks/usePageVisibility.js';
+import { VirtualLogViewer } from '../ui/VirtualLogViewer.js';
 
 interface LiveTerminalProps {
   nodeId: string;
@@ -23,11 +25,11 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
   height = 'h-96',
   className = '',
 }) => {
+  const isVisible = usePageVisibility();
   const [logs, setLogs] = useState<any[]>([]);
   const [stream, setStream] = useState<'both' | 'stdout' | 'stderr'>('both');
   const [search, setSearch] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
-  const terminalRef = useRef<HTMLDivElement>(null);
 
   const fetchLogs = async () => {
     try {
@@ -44,16 +46,11 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
   };
 
   useEffect(() => {
+    if (!isVisible) return;
     fetchLogs();
     const interval = setInterval(fetchLogs, 2500);
     return () => clearInterval(interval);
-  }, [nodeId, processName, stream, search]);
-
-  useEffect(() => {
-    if (autoScroll && terminalRef.current) {
-      terminalRef.current.scrollTop = terminalRef.current.scrollHeight;
-    }
-  }, [logs, autoScroll]);
+  }, [nodeId, processName, stream, search, isVisible]);
 
   const handleDownload = () => {
     const text = logs
@@ -145,46 +142,14 @@ export const LiveTerminal: React.FC<LiveTerminalProps> = ({
         </div>
       </div>
 
-      {/* Terminal Viewport */}
-      <div
-        ref={terminalRef}
-        className={`${height} p-4 font-mono text-xs overflow-y-auto space-y-1 select-text bg-zinc-50 dark:bg-zinc-950`}
-      >
-        {logs.length === 0 ? (
-          <div className="text-center py-12 text-zinc-400 dark:text-zinc-600">
-            Waiting for live output from {processName}...
-          </div>
-        ) : (
-          logs.map((l, i) => {
-            const isErr = l.stream === 'stderr' || /\b(error|fatal|fail)\b/i.test(l.message);
-            const isWarn = /\b(warn|warning)\b/i.test(l.message);
-
-            let colorClass = 'text-zinc-800 dark:text-zinc-300';
-            if (isErr) colorClass = 'text-rose-600 dark:text-rose-400 font-medium';
-            else if (isWarn) colorClass = 'text-amber-600 dark:text-amber-300 font-medium';
-
-            return (
-              <div
-                key={i}
-                className="flex items-start gap-2.5 hover:bg-zinc-200/60 dark:hover:bg-zinc-900/60 px-1 py-0.5 rounded leading-relaxed transition-colors"
-              >
-                <span className="text-[10px] text-zinc-400 dark:text-zinc-600 shrink-0 select-none">
-                  {new Date(l.timestamp).toLocaleTimeString()}
-                </span>
-                <span
-                  className={`text-[10px] uppercase font-bold shrink-0 select-none ${
-                    l.stream === 'stderr'
-                      ? 'text-rose-600 dark:text-rose-400'
-                      : 'text-zinc-500 dark:text-zinc-400'
-                  }`}
-                >
-                  [{l.stream}]
-                </span>
-                <span className={`break-all ${colorClass}`}>{cleanAnsi(l.message)}</span>
-              </div>
-            );
-          })
-        )}
+      {/* Virtualized Terminal Viewport */}
+      <div className={`${height} flex flex-col overflow-hidden`}>
+        <VirtualLogViewer
+          logs={logs}
+          autoScroll={autoScroll}
+          onAutoScrollChange={setAutoScroll}
+          emptyMessage={`Waiting for live output from ${processName}...`}
+        />
       </div>
     </div>
   );

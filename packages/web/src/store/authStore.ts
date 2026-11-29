@@ -60,16 +60,23 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logout: () => {
+    const token = api.getAccessToken();
+    void fetch('/api/v1/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    }).catch(() => {});
     api.clearTokens();
     set({ user: null, isAuthenticated: false });
   },
 
   checkAuth: async () => {
-    if (!api.getAccessToken()) {
-      set({ user: null, isAuthenticated: false, isLoading: false });
-      return;
-    }
     try {
+      const hasSession = await api.restoreSession();
+      if (!hasSession) {
+        set({ user: null, isAuthenticated: false, isLoading: false });
+        return;
+      }
       const data = await api.getMe();
       set({ user: data.user, isAuthenticated: true, isLoading: false });
     } catch {

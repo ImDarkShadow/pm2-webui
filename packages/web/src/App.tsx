@@ -1,31 +1,71 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect } from 'react';
+import {
+  BrowserRouter,
+  Routes,
+  Route,
+  Navigate,
+  useNavigate,
+  useParams,
+  useLocation,
+} from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext.js';
 import { useAuthStore } from './store/authStore.js';
 import { LoginPage } from './pages/LoginPage.js';
 import { AppLayout } from './components/layout/AppLayout.js';
-import { DashboardPage } from './pages/DashboardPage.js';
-import { NodesPage } from './pages/NodesPage.js';
-import { ProcessesPage } from './pages/ProcessesPage.js';
-import { ProcessDetailPage } from './pages/ProcessDetailPage.js';
-import { LogsPage } from './pages/LogsPage.js';
-import { MonitoringPage } from './pages/MonitoringPage.js';
-import { ErrorTracingPage } from './pages/ErrorTracingPage.js';
-import { PluginsPage } from './pages/PluginsPage.js';
-import { DeploymentsPage } from './pages/DeploymentsPage.js';
-import { GitAppDetailPage } from './pages/GitAppDetailPage.js';
-import { AuditPage } from './pages/AuditPage.js';
-import { SettingsPage } from './pages/SettingsPage.js';
 import { ChangePasswordModal } from './components/security/ChangePasswordModal.js';
-
 import { useNodeStore } from './store/nodeStore.js';
 import { api } from './api/client.js';
+
+const DashboardPage = lazy(() => import('./pages/DashboardPage.js').then((m) => ({ default: m.DashboardPage })));
+const NodesPage = lazy(() => import('./pages/NodesPage.js').then((m) => ({ default: m.NodesPage })));
+const ProcessesPage = lazy(() => import('./pages/ProcessesPage.js').then((m) => ({ default: m.ProcessesPage })));
+const ProcessDetailPage = lazy(() => import('./pages/ProcessDetailPage.js').then((m) => ({ default: m.ProcessDetailPage })));
+const LogsPage = lazy(() => import('./pages/LogsPage.js').then((m) => ({ default: m.LogsPage })));
+const MonitoringPage = lazy(() => import('./pages/MonitoringPage.js').then((m) => ({ default: m.MonitoringPage })));
+const ErrorTracingPage = lazy(() => import('./pages/ErrorTracingPage.js').then((m) => ({ default: m.ErrorTracingPage })));
+const PluginsPage = lazy(() => import('./pages/PluginsPage.js').then((m) => ({ default: m.PluginsPage })));
+const DeploymentsPage = lazy(() => import('./pages/DeploymentsPage.js').then((m) => ({ default: m.DeploymentsPage })));
+const GitAppDetailPage = lazy(() => import('./pages/GitAppDetailPage.js').then((m) => ({ default: m.GitAppDetailPage })));
+const AuditPage = lazy(() => import('./pages/AuditPage.js').then((m) => ({ default: m.AuditPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage.js').then((m) => ({ default: m.SettingsPage })));
+
+const ProcessDetailRoute: React.FC = () => {
+  const { processName } = useParams<{ processName: string }>();
+  const navigate = useNavigate();
+  return (
+    <ProcessDetailPage
+      processName={decodeURIComponent(processName || '')}
+      onBack={() => navigate('/processes')}
+    />
+  );
+};
+
+const GitAppDetailRoute: React.FC = () => {
+  const { appId } = useParams<{ appId: string }>();
+  const navigate = useNavigate();
+  return <GitAppDetailPage appId={appId || ''} onBack={() => navigate('/deployments')} />;
+};
+
+const AppLayoutWrapper: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const activeTab = location.pathname.slice(1).split('/')[0] || 'dashboard';
+
+  return (
+    <AppLayout
+      activeTab={activeTab}
+      onTabChange={(tab) => navigate(`/${tab}`)}
+      onSelectProcess={(name) => navigate(`/processes/${encodeURIComponent(name)}`)}
+    >
+      {children}
+    </AppLayout>
+  );
+};
 
 export const AppContent: React.FC = () => {
   const { isAuthenticated, isLoading, checkAuth, user } = useAuthStore();
   const { setNodes } = useNodeStore();
-  const [activeTab, setActiveTab] = useState('dashboard');
-  const [selectedProcessDetail, setSelectedProcessDetail] = useState<string | null>(null);
-  const [selectedAppDetail, setSelectedAppDetail] = useState<string | null>(null);
+  const navigate = useNavigate();
 
   useEffect(() => {
     checkAuth();
@@ -49,68 +89,52 @@ export const AppContent: React.FC = () => {
     return <LoginPage />;
   }
 
-  const handleSelectProcess = (procName: string) => {
-    setSelectedProcessDetail(procName);
-  };
-
-  const handleSelectApp = (appId: string) => {
-    setSelectedAppDetail(appId);
-  };
-
-  const handleTabChange = (tab: string) => {
-    setActiveTab(tab);
-    setSelectedProcessDetail(null);
-    setSelectedAppDetail(null);
-  };
-
   return (
-    <AppLayout activeTab={activeTab} onTabChange={handleTabChange}>
-      {activeTab === 'dashboard' && <DashboardPage onNavigate={handleTabChange} />}
-
-      {activeTab === 'nodes' && <NodesPage />}
-
-      {activeTab === 'processes' &&
-        (selectedProcessDetail ? (
-          <ProcessDetailPage
-            processName={selectedProcessDetail}
-            onBack={() => setSelectedProcessDetail(null)}
+    <AppLayoutWrapper>
+      <Suspense
+        fallback={
+          <div className="py-12 text-center text-xs text-zinc-500">Loading view...</div>
+        }
+      >
+        <Routes>
+          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+          <Route path="/dashboard" element={<DashboardPage onNavigate={(tab) => navigate(`/${tab}`)} />} />
+          <Route path="/nodes" element={<NodesPage />} />
+          <Route
+            path="/processes"
+            element={<ProcessesPage onSelectProcess={(name) => navigate(`/processes/${encodeURIComponent(name)}`)} />}
           />
-        ) : (
-          <ProcessesPage onSelectProcess={handleSelectProcess} />
-        ))}
-
-      {activeTab === 'deployments' &&
-        (selectedAppDetail ? (
-          <GitAppDetailPage appId={selectedAppDetail} onBack={() => setSelectedAppDetail(null)} />
-        ) : (
-          <DeploymentsPage onSelectApp={handleSelectApp} />
-        ))}
-
-      {activeTab === 'logs' && <LogsPage />}
-
-      {activeTab === 'monitoring' && <MonitoringPage />}
-
-      {activeTab === 'errors' && <ErrorTracingPage />}
-
-      {activeTab === 'plugins' && <PluginsPage />}
-
-      {activeTab === 'audit' && <AuditPage />}
-
-      {activeTab === 'settings' && <SettingsPage />}
+          <Route path="/processes/:processName" element={<ProcessDetailRoute />} />
+          <Route
+            path="/deployments"
+            element={<DeploymentsPage onSelectApp={(appId) => navigate(`/deployments/${appId}`)} />}
+          />
+          <Route path="/deployments/:appId" element={<GitAppDetailRoute />} />
+          <Route path="/logs" element={<LogsPage />} />
+          <Route path="/monitoring" element={<MonitoringPage />} />
+          <Route path="/errors" element={<ErrorTracingPage />} />
+          <Route path="/plugins" element={<PluginsPage />} />
+          <Route path="/audit" element={<AuditPage />} />
+          <Route path="/settings" element={<SettingsPage />} />
+          <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        </Routes>
+      </Suspense>
 
       {/* Forced Password Change on First Use */}
       <ChangePasswordModal
         isOpen={Boolean(isAuthenticated && user?.mustChangePassword)}
         isForced={true}
       />
-    </AppLayout>
+    </AppLayoutWrapper>
   );
 };
 
 export const App: React.FC = () => {
   return (
     <ThemeProvider>
-      <AppContent />
+      <BrowserRouter>
+        <AppContent />
+      </BrowserRouter>
     </ThemeProvider>
   );
 };

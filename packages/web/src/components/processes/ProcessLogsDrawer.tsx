@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Terminal,
@@ -7,11 +7,12 @@ import {
   Pause,
   Play,
   Search,
-  ArrowDown,
   Server,
 } from 'lucide-react';
-import { ClusterProcessInfo } from '@pm2-webui/shared';
+import { ClusterProcessInfo, LogLine } from '@pm2-webui/shared';
 import { api } from '../../api/client.js';
+import { usePageVisibility } from '../../hooks/usePageVisibility.js';
+import { VirtualLogViewer, LogItem } from '../ui/VirtualLogViewer.js';
 
 export interface ProcessLogsDrawerProps {
   readonly process: ClusterProcessInfo | null;
@@ -19,55 +20,75 @@ export interface ProcessLogsDrawerProps {
   readonly onClose: () => void;
 }
 
+type DrawerLogEntry = (LogLine | LogItem) & { readonly lineIndex?: number };
+
 const MAX_RING_BUFFER_LINES = 1000;
+const getLogKey = (entry: DrawerLogEntry): string =>
+  entry.lineIndex !== undefined
+    ? `idx:${entry.lineIndex}`
+    : `${entry.timestamp ?? ''}:${entry.stream ?? ''}:${entry.message}`;
 
 export const ProcessLogsDrawer: React.FC<ProcessLogsDrawerProps> = ({
   process: proc,
   isOpen,
   onClose,
 }) => {
-  const [logs, setLogs] = useState<string[]>([]);
+  const isVisible = usePageVisibility();
+  const [logs, setLogs] = useState<DrawerLogEntry[]>([]);
   const [filterType, setFilterType] = useState<'all' | 'out' | 'err'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [isPaused, setIsPaused] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
-  const terminalRef = useRef<HTMLDivElement>(null);
-  const logsEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!isOpen || !proc) return;
+    if (!isOpen || !proc || !isVisible) return;
 
     setLogs([]);
     let isCancelled = false;
+
+    const mergeLines = (prev: DrawerLogEntry[], incoming: DrawerLogEntry[]): DrawerLogEntry[] => {
+      const seen = new Set(prev.map(getLogKey));
+      const next = [...prev];
+      for (const item of incoming) {
+        const key = getLogKey(item);
+        if (!seen.has(key)) {
+          seen.add(key);
+          next.push(item);
+        }
+      }
+      return next.length > MAX_RING_BUFFER_LINES
+        ? next.slice(next.length - MAX_RING_BUFFER_LINES)
+        : next;
+    };
 
     // Initial progressive log fetch
     api
       .getLogs(proc.nodeId, proc.name, { lines: 150 })
       .then((data) => {
         if (isCancelled) return;
-        const initialLines = Array.isArray(data.lines) ? data.lines : [];
+        const initialLines: DrawerLogEntry[] = Array.isArray(data.lines) ? data.lines : [];
         setLogs(initialLines.slice(-MAX_RING_BUFFER_LINES));
       })
       .catch((err) => {
         if (isCancelled) return;
-        setLogs([`[PM2 Web UI Logs] Failed to load initial log chunk: ${err.message}`]);
+        setLogs([
+          {
+            timestamp: Date.now(),
+            stream: 'stderr',
+            message: `[PM2 Web UI Logs] Failed to load initial log chunk: ${err.message}`,
+          },
+        ]);
       });
 
     // Progressive log polling interval
     const interval = setInterval(() => {
       if (isPaused || isCancelled) return;
       api
-        .getLogs(proc.nodeId, proc.name, { lines: 30 })
+        .getLogs(proc.nodeId, proc.name, { lines: 50 })
         .then((data) => {
           if (isCancelled) return;
-          if (data.lines && data.lines.length > 0) {
-            setLogs((prev) => {
-              const combined = [...prev, ...data.lines];
-              if (combined.length > MAX_RING_BUFFER_LINES) {
-                return combined.slice(combined.length - MAX_RING_BUFFER_LINES);
-              }
-              return combined;
-            });
+          if (Array.isArray(data.lines) && data.lines.length > 0) {
+            setLogs((prev) => mergeLines(prev, data.lines));
           }
         })
         .catch(() => {});
@@ -77,29 +98,22 @@ export const ProcessLogsDrawer: React.FC<ProcessLogsDrawerProps> = ({
       isCancelled = true;
       clearInterval(interval);
     };
-  }, [isOpen, proc, isPaused]);
-
-  useEffect(() => {
-    if (autoScroll && logsEndRef.current) {
-      logsEndRef.current.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [logs, autoScroll]);
+  }, [isOpen, proc, isPaused, isVisible]);
 
   if (!isOpen || !proc) return null;
-
-  const handleScroll = () => {
-    if (!terminalRef.current) return;
-    const { scrollTop, scrollHeight, clientHeight } = terminalRef.current;
-    const isAtBottom = scrollHeight - scrollTop - clientHeight < 50;
-    setAutoScroll(isAtBottom);
-  };
 
   const handleClear = () => {
     setLogs([]);
   };
 
   const handleDownload = () => {
-    const blob = new Blob([logs.join('\n')], { type: 'text/plain' });
+    const content = logs
+      .map((l) => {
+        const ts = l.timestamp ? new Date(l.timestamp).toISOString() : '';
+        return `${ts ? `[${ts}] ` : ''}${l.stream ? `[${l.stream}] ` : ''}${l.message ?? ''}`;
+      })
+      .join('\n');
+    const blob = new Blob([content], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -108,10 +122,13 @@ export const ProcessLogsDrawer: React.FC<ProcessLogsDrawerProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const normalizedQuery = searchQuery.toLowerCase();
   const filteredLogs = logs.filter((line) => {
-    if (filterType === 'out' && line.includes('[ERR]')) return false;
-    if (filterType === 'err' && !line.includes('[ERR]') && !line.includes('Error')) return false;
-    if (searchQuery && !line.toLowerCase().includes(searchQuery.toLowerCase())) return false;
+    const msg = line.message ?? '';
+    const isErr = line.stream === 'stderr' || msg.includes('[ERR]');
+    if (filterType === 'out' && isErr) return false;
+    if (filterType === 'err' && !isErr && !msg.includes('Error')) return false;
+    if (normalizedQuery && !msg.toLowerCase().includes(normalizedQuery)) return false;
     return true;
   });
 
@@ -228,54 +245,15 @@ export const ProcessLogsDrawer: React.FC<ProcessLogsDrawerProps> = ({
           </div>
         </div>
 
-        {/* Console Body */}
-        <div
-          ref={terminalRef}
-          onScroll={handleScroll}
-          className="flex-1 p-4 overflow-y-auto font-mono text-[11px] leading-relaxed text-zinc-800 dark:text-zinc-300 bg-zinc-50 dark:bg-zinc-950 space-y-0.5 select-text"
-        >
-          {filteredLogs.length === 0 ? (
-            <div className="py-12 text-center text-zinc-400 dark:text-zinc-600">
-              Waiting for process log output...
-            </div>
-          ) : (
-            filteredLogs.map((line, idx) => {
-              const isError =
-                line.includes('[ERR]') || line.includes('Error:') || line.includes('Exception:');
-              return (
-                <div
-                  key={idx}
-                  className={`break-all py-0.5 px-1 rounded ${
-                    isError
-                      ? 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/20'
-                      : 'hover:bg-zinc-200/60 dark:hover:bg-zinc-900/60'
-                  }`}
-                >
-                  <span className="text-zinc-400 dark:text-zinc-600 select-none mr-2">
-                    {String(idx + 1).padStart(3, '0')}
-                  </span>
-                  {line}
-                </div>
-              );
-            })
-          )}
-          <div ref={logsEndRef} />
+        {/* Virtualized Console Body */}
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <VirtualLogViewer
+            logs={filteredLogs}
+            autoScroll={autoScroll}
+            onAutoScrollChange={setAutoScroll}
+            emptyMessage="Waiting for process log output..."
+          />
         </div>
-
-        {/* Footer Autoscroll Notice */}
-        {!autoScroll && (
-          <div className="absolute bottom-4 right-6">
-            <button
-              onClick={() => {
-                setAutoScroll(true);
-                logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-              }}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white dark:text-zinc-950 text-xs font-bold rounded-full shadow-lg transition-colors"
-            >
-              <ArrowDown size={13} /> Scroll to Bottom
-            </button>
-          </div>
-        )}
       </div>
     </div>
   );

@@ -12,6 +12,7 @@ import {
   Cpu,
 } from 'lucide-react';
 import { ClusterProcessInfo } from '@pm2-webui/shared';
+import { formatUptime } from '../../utils/format.js';
 
 export interface ProcessCardProps {
   readonly process: ClusterProcessInfo;
@@ -64,16 +65,6 @@ export const ProcessCard: React.FC<ProcessCardProps> = ({
     if (cpuPercent > 80) return 'bg-rose-500';
     if (cpuPercent > 50) return 'bg-amber-500';
     return 'bg-emerald-500';
-  };
-
-  const formatUptime = (seconds?: number) => {
-    if (!seconds || seconds <= 0) return '0s';
-    const d = Math.floor(seconds / 86400);
-    const h = Math.floor((seconds % 86400) / 3600);
-    const m = Math.floor((seconds % 3600) / 60);
-    if (d > 0) return `${d}d ${h}h`;
-    if (h > 0) return `${h}h ${m}m`;
-    return `${m}m`;
   };
 
   return (

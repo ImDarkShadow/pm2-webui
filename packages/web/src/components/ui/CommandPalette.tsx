@@ -163,6 +163,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       title: `${proc.name} (id: ${proc.pmId})`,
       subtitle: `Node: ${proc.nodeHostname || 'local'} • Status: ${proc.status} • CPU: ${proc.cpu || 0}%`,
       action: () => {
+        if (proc.nodeId) setSelectedNodeId(proc.nodeId);
         if (onSelectProcess) onSelectProcess(proc.name);
         else onNavigate('processes');
         onClose();

@@ -8,19 +8,17 @@ export interface UserSession {
 }
 
 class ApiClient {
-  private accessToken: string | null = localStorage.getItem('pm2_access_token');
-  private refreshToken: string | null = localStorage.getItem('pm2_refresh_token');
+  private accessToken: string | null = null;
+  private refreshPromise: Promise<boolean> | null = null;
 
-  public setTokens(access: string, refresh: string) {
+  public setTokens(access: string, _refresh?: string) {
     this.accessToken = access;
-    this.refreshToken = refresh;
-    localStorage.setItem('pm2_access_token', access);
-    localStorage.setItem('pm2_refresh_token', refresh);
+    localStorage.removeItem('pm2_refresh_token'); // Purge legacy vulnerable storage
+    localStorage.removeItem('pm2_access_token');
   }
 
   public clearTokens() {
     this.accessToken = null;
-    this.refreshToken = null;
     localStorage.removeItem('pm2_access_token');
     localStorage.removeItem('pm2_refresh_token');
   }
@@ -38,34 +36,50 @@ class ApiClient {
       headers.set('Content-Type', 'application/json');
     }
 
-    let response = await fetch(url, { ...options, headers });
+    let response = await fetch(url, { ...options, headers, credentials: 'include' });
 
-    // Handle Token Expiry & Automatic Refresh
-    if (response.status === 401 && this.refreshToken) {
+    // Handle Token Expiry & Automatic Refresh via HttpOnly cookie
+    if (response.status === 401) {
       const refreshed = await this.tryRefresh();
       if (refreshed) {
         headers.set('Authorization', `Bearer ${this.accessToken}`);
-        response = await fetch(url, { ...options, headers });
+        response = await fetch(url, { ...options, headers, credentials: 'include' });
       } else {
         this.clearTokens();
-        window.location.href = '/login';
+        if (typeof window !== 'undefined' && window.location.pathname !== '/login') {
+          window.location.href = '/login';
+        }
       }
     }
 
     return response;
   }
 
+  public async restoreSession(): Promise<boolean> {
+    if (this.accessToken) return true;
+    return this.tryRefresh();
+  }
+
   private async tryRefresh(): Promise<boolean> {
-    if (!this.refreshToken) return false;
+    if (!this.refreshPromise) {
+      this.refreshPromise = this.performRefresh().finally(() => {
+        this.refreshPromise = null;
+      });
+    }
+    return this.refreshPromise;
+  }
+
+  private async performRefresh(): Promise<boolean> {
     try {
       const res = await fetch('/api/v1/auth/refresh', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken: this.refreshToken }),
+        credentials: 'include', // Sends HttpOnly cookie
+        body: JSON.stringify({}),
       });
       if (res.ok) {
         const data = await res.json();
-        this.setTokens(data.accessToken, data.refreshToken);
+        this.accessToken = data.accessToken;
         return true;
       }
     } catch {
@@ -79,6 +93,7 @@ class ApiClient {
     const res = await fetch('/api/v1/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({ username, password }),
     });
     if (!res.ok) {
@@ -86,7 +101,7 @@ class ApiClient {
       throw new Error(err.message || 'Login failed');
     }
     const data = await res.json();
-    if (!data.requires2FA && data.accessToken && data.refreshToken) {
+    if (!data.requires2FA && data.accessToken) {
       this.setTokens(data.accessToken, data.refreshToken);
     }
     return data;
@@ -96,6 +111,7 @@ class ApiClient {
     const res = await fetch('/api/v1/auth/2fa/verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({ tempToken, code }),
     });
     if (!res.ok) {
@@ -103,7 +119,7 @@ class ApiClient {
       throw new Error(err.message || 'Invalid verification code');
     }
     const data = await res.json();
-    if (data.accessToken && data.refreshToken) {
+    if (data.accessToken) {
       this.setTokens(data.accessToken, data.refreshToken);
     }
     return data;
@@ -213,6 +229,50 @@ class ApiClient {
     return res.json();
   }
 
+  public async getUsers() {
+    const res = await this.fetchWithAuth('/api/v1/users');
+    if (!res.ok) throw new Error('Failed to fetch users');
+    return res.json();
+  }
+
+  public async createUser(payload: {
+    username: string;
+    email: string;
+    password: string;
+    roleName: 'admin' | 'operator' | 'viewer';
+  }) {
+    const res = await this.fetchWithAuth('/api/v1/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ message: 'Failed to create user' }));
+      throw new Error(err.message || 'Failed to create user');
+    }
+    return res.json();
+  }
+
+  public async updateUserRole(userId: string, roleName: 'admin' | 'operator' | 'viewer') {
+    const res = await this.fetchWithAuth(`/api/v1/users/${userId}/role`, {
+      method: 'PATCH',
+      body: JSON.stringify({ roleName }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ message: 'Failed to update role' }));
+      throw new Error(err.message || 'Failed to update role');
+    }
+    return res.json();
+  }
+
+  public async deleteUser(userId: string) {
+    const res = await this.fetchWithAuth(`/api/v1/users/${userId}`, { method: 'DELETE' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ message: 'Failed to delete user' }));
+      throw new Error(err.message || 'Failed to delete user');
+    }
+    return res.json();
+  }
+
   public async getMe() {
     const res = await this.fetchWithAuth('/api/v1/auth/me');
     if (!res.ok) throw new Error('Failed to fetch user profile');
@@ -254,12 +314,6 @@ class ApiClient {
       const err = await res.json().catch(() => ({ message: 'Failed to delete node' }));
       throw new Error(err.message || 'Failed to delete node');
     }
-    return res.json();
-  }
-
-  public async getNodeDelegationToken(nodeId: string) {
-    const res = await this.fetchWithAuth(`/api/v1/nodes/${nodeId}/token`, { method: 'POST' });
-    if (!res.ok) throw new Error('Failed to get delegation token');
     return res.json();
   }
 
@@ -309,7 +363,7 @@ class ApiClient {
     params?: Record<string, unknown>,
   ) {
     const res = await this.fetchWithAuth(
-      `/api/v1/nodes/${nodeId}/processes/${target}/trigger-action`,
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/processes/${encodeURIComponent(String(target))}/trigger-action`,
       {
         method: 'POST',
         body: JSON.stringify({ actionName, params }),
@@ -323,13 +377,17 @@ class ApiClient {
   }
 
   public async getProcessEnv(nodeId: string, target: string) {
-    const res = await this.fetchWithAuth(`/api/v1/nodes/${nodeId}/processes/${target}/env`);
+    const res = await this.fetchWithAuth(
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/processes/${encodeURIComponent(target)}/env`,
+    );
     if (!res.ok) throw new Error('Failed to fetch process environment');
     return res.json();
   }
 
   public async revealProcessEnvKey(nodeId: string, target: string, key: string) {
-    const res = await this.fetchWithAuth(`/api/v1/nodes/${nodeId}/processes/${target}/reveal-env`, {
+    const res = await this.fetchWithAuth(
+      `/api/v1/nodes/${encodeURIComponent(nodeId)}/processes/${encodeURIComponent(target)}/reveal-env`,
+      {
       method: 'POST',
       body: JSON.stringify({ key }),
     });
@@ -435,11 +493,12 @@ class ApiClient {
 
   public async getErrorTraces(
     nodeId: string,
-    params: { processName?: string; resolved?: boolean; search?: string; limit?: number } = {},
+    params: { processName?: string; status?: 'unresolved' | 'resolved' | 'ignored' | 'all'; resolved?: boolean; search?: string; limit?: number } = {},
   ) {
     const qs = new URLSearchParams();
     if (params.processName) qs.set('processName', params.processName);
-    if (params.resolved !== undefined) qs.set('resolved', String(params.resolved));
+    const status = params.status ?? (params.resolved === false ? 'unresolved' : params.resolved === true ? 'resolved' : 'all');
+    qs.set('status', status);
     if (params.search) qs.set('search', params.search);
     if (params.limit) qs.set('limit', String(params.limit));
 
