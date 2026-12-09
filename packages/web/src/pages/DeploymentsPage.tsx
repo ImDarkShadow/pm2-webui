@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { GitBranch, Rocket, Plus, Terminal, Search } from 'lucide-react';
 import { api } from '../api/client.js';
 import { useNodeStore } from '../store/nodeStore.js';
+import { usePageVisibility } from '../hooks/usePageVisibility.js';
 
 interface DeploymentsPageProps {
   onSelectApp: (appId: string) => void;
@@ -9,6 +10,7 @@ interface DeploymentsPageProps {
 
 export const DeploymentsPage: React.FC<DeploymentsPageProps> = ({ onSelectApp }) => {
   const { nodes } = useNodeStore();
+  const isVisible = usePageVisibility();
   const [apps, setApps] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -41,10 +43,17 @@ export const DeploymentsPage: React.FC<DeploymentsPageProps> = ({ onSelectApp })
   };
 
   useEffect(() => {
+    if (nodes.length > 0 && (!formData.nodeId || formData.nodeId === 'local')) {
+      setFormData((prev) => ({ ...prev, nodeId: nodes[0].id }));
+    }
+  }, [nodes, formData.nodeId]);
+
+  useEffect(() => {
+    if (!isVisible) return;
     loadApps();
     const interval = setInterval(loadApps, 5000);
     return () => clearInterval(interval);
-  }, []);
+  }, [isVisible]);
 
   const handleCreateApp = async (e: React.FormEvent) => {
     e.preventDefault();

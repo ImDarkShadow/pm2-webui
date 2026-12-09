@@ -76,6 +76,8 @@ export const PluginsPage: React.FC = () => {
             return match ? { ...base, ...match } : base;
           });
           setPlugins(merged);
+        } else {
+          setPlugins(OFFICIAL_PLUGINS);
         }
       }
     } catch (err) {

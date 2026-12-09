@@ -1,10 +1,13 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Terminal, Search, Download, ArrowDown } from 'lucide-react';
 import { api } from '../api/client.js';
 import { useNodeStore } from '../store/nodeStore.js';
+import { usePageVisibility } from '../hooks/usePageVisibility.js';
+import { VirtualLogViewer } from '../components/ui/VirtualLogViewer.js';
 
 export const LogsPage: React.FC = () => {
   const { selectedNodeId } = useNodeStore();
+  const isVisible = usePageVisibility();
   const [processes, setProcesses] = useState<any[]>([]);
   const [selectedProcess, setSelectedProcess] = useState<string>('');
   const [stream, setStream] = useState<string>('both');
@@ -16,17 +19,22 @@ export const LogsPage: React.FC = () => {
   const [autoScroll, setAutoScroll] = useState(true);
   const [loading, setLoading] = useState(false);
 
-  const logContainerRef = useRef<HTMLDivElement>(null);
-
-  // Load Process List
+  // Load Process List (reset selected process when node changes)
   useEffect(() => {
     if (!selectedNodeId) return;
-    api.getProcesses(selectedNodeId).then((procs) => {
-      setProcesses(procs);
-      if (procs.length > 0 && !selectedProcess) {
-        setSelectedProcess(procs[0].name);
-      }
-    });
+    setSelectedProcess('');
+    setRawLogs([]);
+    setSummaries([]);
+    api
+      .getProcesses(selectedNodeId)
+      .then((procs) => {
+        const list = Array.isArray(procs) ? procs : [];
+        setProcesses(list);
+        if (list.length > 0) {
+          setSelectedProcess(list[0].name);
+        }
+      })
+      .catch(console.error);
   }, [selectedNodeId]);
 
   // Load Hierarchical Summary Tree
@@ -59,17 +67,11 @@ export const LogsPage: React.FC = () => {
   };
 
   useEffect(() => {
+    if (!isVisible) return;
     fetchRawLogs();
     const interval = setInterval(fetchRawLogs, 3000);
     return () => clearInterval(interval);
-  }, [selectedNodeId, selectedProcess, stream, search, isRegex]);
-
-  // Auto-scroll effect
-  useEffect(() => {
-    if (autoScroll && logContainerRef.current) {
-      logContainerRef.current.scrollTop = logContainerRef.current.scrollHeight;
-    }
-  }, [rawLogs, autoScroll]);
+  }, [selectedNodeId, selectedProcess, stream, search, isRegex, isVisible]);
 
   const handleDownload = () => {
     const content = rawLogs
@@ -215,46 +217,14 @@ export const LogsPage: React.FC = () => {
         </button>
       </div>
 
-      {/* Log Output Window */}
-      <div
-        ref={logContainerRef}
-        className="flex-1 bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800/90 rounded-xl p-4 font-mono text-xs overflow-y-auto space-y-1 select-text shadow-xs"
-      >
-        {rawLogs.length === 0 ? (
-          <div className="text-center py-16 text-zinc-400 dark:text-zinc-600">
-            {loading ? 'Fetching log streams...' : 'No logs available for selected process.'}
-          </div>
-        ) : (
-          rawLogs.map((line, idx) => {
-            const isErr = line.stream === 'stderr' || /\b(error|fatal|fail)\b/i.test(line.message);
-            const isWarn = /\b(warn|warning)\b/i.test(line.message);
-
-            let colorClass = 'text-zinc-800 dark:text-zinc-300';
-            if (isErr) colorClass = 'text-rose-600 dark:text-rose-400 font-medium';
-            else if (isWarn) colorClass = 'text-amber-600 dark:text-amber-300 font-medium';
-
-            return (
-              <div
-                key={idx}
-                className="flex items-start gap-3 hover:bg-zinc-200/60 dark:hover:bg-zinc-900/60 px-1.5 py-0.5 rounded leading-relaxed transition-colors"
-              >
-                <span className="text-[10px] text-zinc-400 dark:text-zinc-600 shrink-0 select-none">
-                  {new Date(line.timestamp).toLocaleTimeString()}
-                </span>
-                <span
-                  className={`text-[10px] uppercase font-bold shrink-0 select-none ${
-                    line.stream === 'stderr'
-                      ? 'text-rose-600 dark:text-rose-400'
-                      : 'text-zinc-500 dark:text-zinc-400'
-                  }`}
-                >
-                  [{line.stream}]
-                </span>
-                <span className={`break-all ${colorClass}`}>{line.message}</span>
-              </div>
-            );
-          })
-        )}
+      {/* Log Output Window (Virtualized for 60fps performance with 10k+ lines) */}
+      <div className="flex-1 min-h-0 border border-zinc-200 dark:border-zinc-800/90 rounded-xl overflow-hidden shadow-xs flex flex-col">
+        <VirtualLogViewer
+          logs={rawLogs}
+          autoScroll={autoScroll}
+          onAutoScrollChange={setAutoScroll}
+          emptyMessage={loading ? 'Fetching log streams...' : 'No logs available for selected process.'}
+        />
       </div>
     </div>
   );

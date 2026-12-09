@@ -12,6 +12,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../api/client.js';
+import { usePageVisibility } from '../hooks/usePageVisibility.js';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog.js';
 
 interface GitAppDetailPageProps {
   appId: string;
@@ -19,6 +21,7 @@ interface GitAppDetailPageProps {
 }
 
 export const GitAppDetailPage: React.FC<GitAppDetailPageProps> = ({ appId, onBack }) => {
+  const isVisible = usePageVisibility();
   const [app, setApp] = useState<any | null>(null);
   const [deployments, setDeployments] = useState<any[]>([]);
   const [activeTab, setActiveTab] = useState<'history' | 'terminal' | 'config'>('history');
@@ -27,7 +30,21 @@ export const GitAppDetailPage: React.FC<GitAppDetailPageProps> = ({ appId, onBac
   const [loading, setLoading] = useState(true);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
+  const [copiedLog, setCopiedLog] = useState(false);
   const [isDeploying, setIsDeploying] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    isOpen: boolean;
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    variant?: 'danger' | 'warning' | 'info';
+    onConfirm: () => void;
+  }>({
+    isOpen: false,
+    title: '',
+    message: '',
+    onConfirm: () => {},
+  });
 
   const loadData = async () => {
     try {
@@ -39,13 +56,12 @@ export const GitAppDetailPage: React.FC<GitAppDetailPageProps> = ({ appId, onBac
       setDeployments(depsData || []);
 
       if (depsData && depsData.length > 0) {
+        const targetId = selectedDeployId || depsData[0].id;
         if (!selectedDeployId) {
-          setSelectedDeployId(depsData[0].id);
-          setSelectedDeployLogs(depsData[0].logs || '');
-        } else {
-          const current = depsData.find((d: any) => d.id === selectedDeployId);
-          if (current) setSelectedDeployLogs(current.logs || '');
+          setSelectedDeployId(targetId);
         }
+        const detail = await api.getDeployment(targetId).catch(() => null);
+        if (detail) setSelectedDeployLogs(detail.logs || '');
       }
     } catch (err) {
       console.error('Failed to load git app console', err);
@@ -55,10 +71,11 @@ export const GitAppDetailPage: React.FC<GitAppDetailPageProps> = ({ appId, onBac
   };
 
   useEffect(() => {
+    if (!isVisible) return;
     loadData();
     const interval = setInterval(loadData, 3000);
     return () => clearInterval(interval);
-  }, [appId, selectedDeployId]);
+  }, [appId, selectedDeployId, isVisible]);
 
   const handleTriggerDeploy = async () => {
     try {
@@ -76,8 +93,7 @@ export const GitAppDetailPage: React.FC<GitAppDetailPageProps> = ({ appId, onBac
     }
   };
 
-  const handleRollback = async (deployId: string) => {
-    if (!confirm('Are you sure you want to rollback to this release?')) return;
+  const executeRollback = async (deployId: string) => {
     try {
       const res = await api.rollbackDeploy(appId, deployId);
       if (res && res.id) {
@@ -90,9 +106,21 @@ export const GitAppDetailPage: React.FC<GitAppDetailPageProps> = ({ appId, onBac
     }
   };
 
-  const handleDeleteApp = async () => {
-    if (!confirm('Are you sure you want to delete this Git application and stop its PM2 process?'))
-      return;
+  const handleRollback = (deployId: string) => {
+    setConfirmDialog({
+      isOpen: true,
+      title: 'Rollback Release',
+      message: 'Are you sure you want to rollback to this release? The running process will reload from this revision.',
+      confirmLabel: 'Rollback Now',
+      variant: 'warning',
+      onConfirm: () => {
+        setConfirmDialog((c) => ({ ...c, isOpen: false }));
+        executeRollback(deployId);
+      },
+    });
+  };
+
+  const executeDeleteApp = async () => {
     try {
       await api.deleteGitApp(appId);
       onBack();
@@ -101,11 +129,28 @@ export const GitAppDetailPage: React.FC<GitAppDetailPageProps> = ({ appId, onBac
     }
   };
 
-  const copyToClipboard = (text: string, type: 'webhook' | 'secret') => {
+  const handleDeleteApp = () => {
+    setConfirmDialog({
+      isOpen: true,
+      title: 'Delete Git Application',
+      message: 'Are you sure you want to delete this Git application and stop its PM2 process? This cannot be undone.',
+      confirmLabel: 'Delete Application',
+      variant: 'danger',
+      onConfirm: () => {
+        setConfirmDialog((c) => ({ ...c, isOpen: false }));
+        executeDeleteApp();
+      },
+    });
+  };
+
+  const copyToClipboard = (text: string, type: 'webhook' | 'secret' | 'log') => {
     navigator.clipboard.writeText(text);
     if (type === 'webhook') {
       setCopiedWebhook(true);
       setTimeout(() => setCopiedWebhook(false), 2000);
+    } else if (type === 'log') {
+      setCopiedLog(true);
+      setTimeout(() => setCopiedLog(false), 2000);
     } else {
       setCopiedSecret(true);
       setTimeout(() => setCopiedSecret(false), 2000);
@@ -344,10 +389,15 @@ export const GitAppDetailPage: React.FC<GitAppDetailPageProps> = ({ appId, onBac
               </span>
             </div>
             <button
-              onClick={() => copyToClipboard(selectedDeployLogs, 'secret')}
+              onClick={() => copyToClipboard(selectedDeployLogs, 'log')}
               className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 flex items-center gap-1 transition-colors"
             >
-              <Copy size={11} /> Copy Log
+              {copiedLog ? (
+                <Check size={11} className="text-emerald-500" />
+              ) : (
+                <Copy size={11} />
+              )}{' '}
+              {copiedLog ? 'Copied' : 'Copy Log'}
             </button>
           </div>
           <pre className="p-4 text-[12px] font-mono text-zinc-800 dark:text-zinc-200 h-96 overflow-y-auto whitespace-pre-wrap select-text leading-relaxed bg-zinc-50 dark:bg-zinc-950">
@@ -442,6 +492,17 @@ export const GitAppDetailPage: React.FC<GitAppDetailPageProps> = ({ appId, onBac
           </div>
         </div>
       )}
+
+      {/* Action Confirmation Modal */}
+      <ConfirmDialog
+        isOpen={confirmDialog.isOpen}
+        title={confirmDialog.title}
+        message={confirmDialog.message}
+        confirmLabel={confirmDialog.confirmLabel}
+        variant={confirmDialog.variant}
+        onConfirm={confirmDialog.onConfirm}
+        onCancel={() => setConfirmDialog((c) => ({ ...c, isOpen: false }))}
+      />
     </div>
   );
 };

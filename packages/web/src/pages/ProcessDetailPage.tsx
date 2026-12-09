@@ -4,37 +4,28 @@ import {
   RotateCw,
   Square,
   Play,
-  Eye,
-  EyeOff,
   Cpu,
-  HardDrive,
-  Clock,
   ShieldAlert,
   Activity,
-  Zap,
   Terminal as TerminalIcon,
   PlayCircle,
   Sliders,
-  GitBranch,
-  Folder,
-  User,
   Copy,
   Check,
-  ExternalLink,
   AlertOctagon,
-  Flame,
-  CheckCircle2,
   RotateCcw,
-  BookmarkCheck,
-  BookmarkPlus,
-  ArrowDownToLine,
 } from 'lucide-react';
 import { api } from '../api/client.js';
 import { useNodeStore } from '../store/nodeStore.js';
+import { usePageVisibility } from '../hooks/usePageVisibility.js';
 import { StatusBadge } from '../components/ui/StatusBadge.js';
-import { MetricsAreaChart } from '../components/charts/MetricsAreaChart.js';
 import { LiveTerminal } from '../components/terminal/LiveTerminal.js';
 import { Modal } from '../components/ui/Modal.js';
+import { ProcessOverviewTab } from './process-detail/ProcessOverviewTab.js';
+import { ProcessProbesTab } from './process-detail/ProcessProbesTab.js';
+import { ProcessErrorsTab } from './process-detail/ProcessErrorsTab.js';
+import { ProcessActionsTab } from './process-detail/ProcessActionsTab.js';
+import { ProcessEnvTab } from './process-detail/ProcessEnvTab.js';
 
 interface ProcessDetailPageProps {
   processName: string;
@@ -43,6 +34,7 @@ interface ProcessDetailPageProps {
 
 export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processName, onBack }) => {
   const { selectedNodeId, nodes } = useNodeStore();
+  const isVisible = usePageVisibility();
   const [processInfo, setProcessInfo] = useState<any | null>(null);
   const [activeTab, setActiveTab] = useState<
     'overview' | 'probes' | 'errors' | 'actions' | 'terminal' | 'env'
@@ -56,7 +48,6 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
   const maxCores = Math.max(processInfo?.cpuCores || currentNode?.cpuCores || 1, 1);
   const halfCores = Math.max(Math.floor(maxCores / 2), 1);
   const [loading, setLoading] = useState(true);
-  const [copiedCommit, setCopiedCommit] = useState(false);
 
   // Live streaming time-series history for charts
   const [procMetricsHistory, setProcMetricsHistory] = useState<any[]>([]);
@@ -84,17 +75,18 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
     try {
       const now = Date.now();
       const past24h = now - 24 * 60 * 60 * 1000;
-      const data = await api.getProcessMetrics(selectedNodeId, processName, past24h, now, 500);
+      const resp = await api.getProcessMetrics(selectedNodeId, processName, past24h, now, 500);
+      const data = Array.isArray(resp) ? resp : (resp?.history || []);
       if (Array.isArray(data) && data.length > 0) {
         const formatted = data.map((m: any) => {
           const d = new Date(m.timestamp);
           return {
             time: d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             rawTimestamp: m.timestamp,
-            cpu: m.cpuPercent ?? 0,
+            cpu: m.cpu ?? m.cpuPercent ?? 0,
             memory: Math.round((m.memoryBytes || 0) / (1024 * 1024)),
-            heapUsed: m.heapUsed ? Math.round(m.heapUsed / (1024 * 1024)) : undefined,
-            heapTotal: m.heapTotal ? Math.round(m.heapTotal / (1024 * 1024)) : undefined,
+            heapUsed: m.heapUsedMb ?? (m.heapUsed ? Math.round(m.heapUsed / (1024 * 1024)) : undefined),
+            heapTotal: m.heapTotalMb ?? (m.heapTotal ? Math.round(m.heapTotal / (1024 * 1024)) : undefined),
             eventLoop: m.eventLoopDelayMs ?? 0,
             rps: m.rps ?? 0,
             latency: m.latencyMs ?? 0,
@@ -126,10 +118,10 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
     try {
       await api.resolveErrorTrace(selectedNodeId, errorId);
       setProcErrors((prev) =>
-        prev.map((t) => (t.id === errorId ? { ...t, resolved: true, resolvedAt: Date.now() } : t)),
+        prev.map((t) => (t.id === errorId ? { ...t, status: 'resolved', resolved: true, resolvedAt: Date.now() } : t)),
       );
       if (selectedErrorTrace?.id === errorId) {
-        setSelectedErrorTrace((prev: any) => ({ ...prev, resolved: true, resolvedAt: Date.now() }));
+        setSelectedErrorTrace((prev: any) => ({ ...prev, status: 'resolved', resolved: true, resolvedAt: Date.now() }));
       }
     } catch (err: any) {
       alert(`Failed to resolve error: ${err.message}`);
@@ -161,7 +153,7 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
             heapUsed: found.heapUsedMb,
             heapTotal: found.heapTotalMb,
             rps: found.rps || 0,
-            eventLoop: found.eventLoopDelayMs || 0.8,
+            eventLoop: found.eventLoopDelayMs ?? 0,
           };
 
           if (prev.length === 0) {
@@ -246,7 +238,7 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
       if (commits.length > 1) {
         setSelectedCommitHash(commits[1].hash);
       }
-    } catch (err: any) {
+    } catch {
       setCommitsList([]);
     } finally {
       setCommitsLoading(false);
@@ -282,10 +274,11 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
   }, [selectedNodeId, processName]);
 
   useEffect(() => {
+    if (!isVisible) return;
     loadDetails();
     const interval = setInterval(loadDetails, 4000);
     return () => clearInterval(interval);
-  }, [selectedNodeId, processName]);
+  }, [selectedNodeId, processName, isVisible]);
 
   const handleRevealKey = async (key: string) => {
     if (!selectedNodeId) return;
@@ -295,6 +288,14 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
     } catch (err: any) {
       alert(`Failed to reveal secret: ${err.message}`);
     }
+  };
+
+  const handleMaskKey = (key: string) => {
+    setRevealedKeys((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
   };
 
   const handleAction = async (action: string) => {
@@ -437,652 +438,62 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
 
       {/* Tab 1: Overview */}
       {activeTab === 'overview' && (
-        <div className="space-y-6">
-          {/* Quick Metrics Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-4 shadow-sm">
-              <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                <span>CPU Usage</span>
-                <Cpu size={15} />
-              </div>
-              <div className="mt-3 text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-                {processInfo?.monit?.cpu || 0}%
-              </div>
-            </div>
-
-            <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-4 shadow-sm">
-              <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                <span>Memory RSS</span>
-                <HardDrive size={15} />
-              </div>
-              <div className="mt-3 text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-                {((processInfo?.monit?.memory || 0) / (1024 * 1024)).toFixed(1)} MB
-              </div>
-            </div>
-
-            <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-4 shadow-sm">
-              <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                <span>V8 Heap Allocated</span>
-                <Activity size={15} />
-              </div>
-              <div className="mt-3 text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-                {processInfo?.heapUsedMb
-                  ? `${processInfo.heapUsedMb} MB`
-                  : `${(((processInfo?.monit?.memory || 0) / (1024 * 1024)) * 0.7).toFixed(1)} MB`}
-              </div>
-            </div>
-
-            <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-4 shadow-sm">
-              <div className="flex items-center justify-between text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                <span>Restarts & Stability</span>
-                <Clock size={15} />
-              </div>
-              <div className="mt-3 flex items-baseline gap-2">
-                <span className="text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-                  {processInfo?.restarts || 0}
-                </span>
-                <span className="text-xs text-zinc-500">restarts</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Time Series Area Chart */}
-          <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-sm space-y-3">
-            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-              Process CPU & Memory Timeline
-            </h2>
-            <MetricsAreaChart
-              data={procMetricsHistory}
-              series={[
-                { key: 'cpu', label: 'CPU %', color: '#38bdf8', unit: '%' },
-                { key: 'memory', label: 'Memory (MB)', color: '#a855f7', unit: 'MB' },
-              ]}
-              height={220}
-            />
-          </div>
-
-          {/* Git & Version Control Details (Auto-Detected) */}
-          <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-sm space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <GitBranch size={16} className="text-sky-500" />
-                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                  Version Control & Git Information
-                </h2>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {processInfo?.git ? (
-                  <>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                        processInfo.git.isDirty
-                          ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/20'
-                          : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20'
-                      }`}
-                    >
-                      {processInfo.git.isDirty ? 'Uncommitted Local Changes' : 'Clean Working Tree'}
-                    </span>
-
-                    {/* Track in Deployments Badge or Button */}
-                    {gitTracked ? (
-                      <a
-                        href="/deployments"
-                        className="px-2.5 py-1 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 text-xs font-semibold flex items-center gap-1.5 transition-colors"
-                        title="View registered deployment application"
-                      >
-                        <BookmarkCheck size={13} />
-                        <span>Tracked in Deployments</span>
-                        <ExternalLink size={10} />
-                      </a>
-                    ) : (
-                      <button
-                        onClick={handleTrackInDeployments}
-                        disabled={trackingLoading}
-                        className="px-2.5 py-1 rounded bg-sky-500/10 hover:bg-sky-500/20 text-sky-600 dark:text-sky-400 border border-sky-500/20 text-xs font-semibold flex items-center gap-1.5 transition-colors"
-                        title="Register process into Git Deployments"
-                      >
-                        <BookmarkPlus size={13} />
-                        <span>{trackingLoading ? 'Linking...' : 'Track in Deployments'}</span>
-                      </button>
-                    )}
-
-                    {/* Git Pull & Rebase Button */}
-                    <button
-                      onClick={handleProcessGitPull}
-                      disabled={gitPullLoading}
-                      className="px-2.5 py-1 rounded bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-700 text-xs font-medium flex items-center gap-1.5 transition-colors shadow-2xs"
-                      title="Pull latest code from remote and reload process"
-                    >
-                      <ArrowDownToLine
-                        size={13}
-                        className={gitPullLoading ? 'animate-bounce text-sky-500' : 'text-sky-500'}
-                      />
-                      <span>{gitPullLoading ? 'Pulling...' : 'Pull & Rebase'}</span>
-                    </button>
-
-                    {/* Rollback Button */}
-                    <button
-                      onClick={handleOpenRollbackModal}
-                      className="px-2.5 py-1 rounded bg-zinc-100 dark:bg-zinc-800 hover:bg-amber-100 dark:hover:bg-amber-950/40 text-zinc-800 dark:text-zinc-200 hover:text-amber-600 dark:hover:text-amber-400 border border-zinc-200 dark:border-zinc-700 text-xs font-medium flex items-center gap-1.5 transition-colors shadow-2xs"
-                      title="Rollback process to a previous git commit"
-                    >
-                      <RotateCcw size={13} className="text-amber-500" />
-                      <span>Rollback...</span>
-                    </button>
-                  </>
-                ) : (
-                  <span className="text-[11px] text-zinc-400 font-mono">
-                    No Git repository detected
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {/* Git Feedback Alert */}
-            {gitFeedback && (
-              <div
-                className={`p-2.5 rounded-lg text-xs flex items-center justify-between border ${
-                  gitFeedback.type === 'success'
-                    ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-700 dark:text-emerald-300'
-                    : 'bg-rose-500/10 border-rose-500/20 text-rose-700 dark:text-rose-300'
-                }`}
-              >
-                <span>{gitFeedback.text}</span>
-                <button
-                  onClick={() => setGitFeedback(null)}
-                  className="text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 ml-2"
-                >
-                  &times;
-                </button>
-              </div>
-            )}
-
-            {processInfo?.git ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                <div className="space-y-3">
-                  <div>
-                    <span className="text-zinc-500 text-[11px] block">Active Branch</span>
-                    <span className="font-mono font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5 mt-0.5">
-                      <GitBranch size={13} className="text-sky-500" /> {processInfo.git.branch}
-                    </span>
-                  </div>
-
-                  <div>
-                    <span className="text-zinc-500 text-[11px] block">Latest Commit Hash</span>
-                    <div className="flex items-center gap-2 mt-0.5">
-                      <span className="font-mono text-zinc-800 dark:text-zinc-200 bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 rounded">
-                        {processInfo.git.commitHash || 'N/A'}
-                      </span>
-                      {processInfo.git.commitHash && (
-                        <button
-                          onClick={() => {
-                            navigator.clipboard.writeText(processInfo.git.commitHash);
-                            setCopiedCommit(true);
-                            setTimeout(() => setCopiedCommit(false), 2000);
-                          }}
-                          className="p-1 text-zinc-400 hover:text-zinc-200"
-                          title="Copy Commit SHA"
-                        >
-                          {copiedCommit ? (
-                            <Check size={12} className="text-emerald-500" />
-                          ) : (
-                            <Copy size={12} />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {processInfo.git.remoteUrl && (
-                    <div>
-                      <span className="text-zinc-500 text-[11px] block">Remote Origin</span>
-                      <a
-                        href={processInfo.git.remoteUrl.replace(
-                          /^git@github\.com:/,
-                          'https://github.com/',
-                        )}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="font-mono text-sky-600 dark:text-sky-400 hover:underline flex items-center gap-1 mt-0.5 truncate"
-                      >
-                        {processInfo.git.remoteUrl} <ExternalLink size={11} />
-                      </a>
-                    </div>
-                  )}
-                </div>
-
-                <div className="space-y-3">
-                  <div>
-                    <span className="text-zinc-500 text-[11px] block">Commit Message & Author</span>
-                    <p className="font-medium text-zinc-800 dark:text-zinc-200 mt-0.5">
-                      "{processInfo.git.commitMessage || 'N/A'}"
-                    </p>
-                    {processInfo.git.commitAuthor && (
-                      <span className="text-[11px] text-zinc-500 flex items-center gap-1 mt-1">
-                        <User size={11} /> {processInfo.git.commitAuthor}
-                        {processInfo.git.commitDate && (
-                          <span className="text-zinc-400 ml-1">
-                            •{' '}
-                            {new Date(processInfo.git.commitDate).toLocaleString([], {
-                              dateStyle: 'medium',
-                              timeStyle: 'short',
-                            })}
-                          </span>
-                        )}
-                      </span>
-                    )}
-                  </div>
-
-                  <div>
-                    <span className="text-zinc-500 text-[11px] block">Working Directory (CWD)</span>
-                    <span className="font-mono text-[11px] text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5 mt-0.5 truncate">
-                      <Folder size={12} className="text-purple-500 shrink-0" />{' '}
-                      {processInfo.cwd || processInfo.scriptPath}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="p-3 bg-zinc-50 dark:bg-zinc-950/60 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-500 text-xs flex items-center gap-2">
-                <Folder size={14} className="text-zinc-400" />
-                <span>
-                  Working Directory:{' '}
-                  <code className="font-mono">
-                    {processInfo?.cwd || processInfo?.scriptPath || 'Unknown'}
-                  </code>
-                </span>
-              </div>
-            )}
-          </div>
-        </div>
+        <ProcessOverviewTab
+          processInfo={processInfo}
+          procMetricsHistory={procMetricsHistory}
+          gitTracked={gitTracked}
+          trackingLoading={trackingLoading}
+          gitPullLoading={gitPullLoading}
+          gitFeedback={gitFeedback}
+          onTrackInDeployments={handleTrackInDeployments}
+          onProcessGitPull={handleProcessGitPull}
+          onOpenRollbackModal={handleOpenRollbackModal}
+          onClearGitFeedback={() => setGitFeedback(null)}
+        />
       )}
 
       {/* Tab 2: Custom Probes & Metrics */}
       {activeTab === 'probes' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-4 shadow-sm">
-              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
-                <Zap size={14} className="text-sky-500" /> HTTP Throughput
-              </span>
-              <div className="mt-3 text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-                {processInfo?.rps ? `${processInfo.rps} req/min` : '0 req/min'}
-              </div>
-            </div>
-
-            <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-4 shadow-sm">
-              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
-                <Clock size={14} className="text-rose-500" /> Mean Latency
-              </span>
-              <div className="mt-3 text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-                {processInfo?.latencyMs != null ? `${processInfo.latencyMs} ms` : '—'}
-              </div>
-            </div>
-
-            <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-4 shadow-sm">
-              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
-                <Activity size={14} className="text-amber-500" /> Event Loop Delay
-              </span>
-              <div className="mt-3 text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-                {processInfo?.eventLoopDelayMs != null ? `${processInfo.eventLoopDelayMs} ms` : '—'}
-              </div>
-            </div>
-
-            <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-4 shadow-sm">
-              <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                Active Handles / Reqs
-              </span>
-              <div className="mt-3 text-2xl font-bold text-zinc-900 dark:text-zinc-100">
-                {processInfo?.activeHandles != null ? processInfo.activeHandles : '—'} /{' '}
-                {processInfo?.activeRequests != null ? processInfo.activeRequests : '—'}
-              </div>
-            </div>
-          </div>
-
-          {/* Custom Probes Table */}
-          <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-sm">
-            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 mb-3">
-              Application Probes
-            </h2>
-            {processInfo?.customProbes && Object.keys(processInfo.customProbes).length > 0 ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 font-mono text-xs">
-                {Object.entries(processInfo.customProbes).map(([k, v]: any) => (
-                  <div
-                    key={k}
-                    className="p-3 bg-zinc-50 dark:bg-zinc-950/60 rounded-lg border border-zinc-200 dark:border-zinc-800 flex justify-between items-center"
-                  >
-                    <span className="text-zinc-600 dark:text-zinc-400">{k}</span>
-                    <span className="font-bold text-zinc-900 dark:text-zinc-100">
-                      {v.value} {v.unit || ''}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="text-xs text-zinc-500 py-6 text-center">
-                No custom @pm2/io probes detected for this process.
-              </div>
-            )}
-          </div>
-
-          {/* V8 Heap Memory Timeline */}
-          <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-sm space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-                <Activity size={16} className="text-purple-500" />
-                V8 Heap Allocation & Memory Timeline
-              </h2>
-              <span className="text-xs font-mono text-zinc-400">MB</span>
-            </div>
-            <MetricsAreaChart
-              data={procMetricsHistory}
-              series={[
-                { key: 'memory', label: 'RAM RSS', color: '#a855f7', unit: 'MB' },
-                { key: 'heapUsed', label: 'V8 Heap Used', color: '#ec4899', unit: 'MB' },
-                { key: 'heapTotal', label: 'V8 Heap Total', color: '#38bdf8', unit: 'MB' },
-              ]}
-              height={200}
-              yAxisUnit=" MB"
-            />
-          </div>
-        </div>
+        <ProcessProbesTab
+          processInfo={processInfo}
+          procMetricsHistory={procMetricsHistory}
+        />
       )}
 
-      {/* Tab: Process Errors & Crashes */}
+      {/* Tab 3: Process Errors & Crashes */}
       {activeTab === 'errors' && (
-        <div className="space-y-6">
-          {/* 1. Error Traces Table */}
-          <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-sm space-y-4">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-                  <AlertOctagon size={16} className="text-rose-500" />
-                  Exception Groups & Stack Traces ({procErrors.length})
-                </h2>
-                <p className="text-xs text-zinc-500 mt-0.5">
-                  Fingerprinted unhandled exceptions detected in {processName}'s logs.
-                </p>
-              </div>
-              <button
-                onClick={loadProcessObservability}
-                className="p-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200 text-xs flex items-center gap-1.5 transition-colors"
-              >
-                <RotateCw size={13} /> Refresh
-              </button>
-            </div>
-
-            {procErrors.length === 0 ? (
-              <div className="p-8 text-center text-xs text-zinc-400">
-                <CheckCircle2 size={24} className="mx-auto text-emerald-500 mb-1.5" />
-                No unhandled error traces recorded for {processName}.
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="border-b border-zinc-200 dark:border-zinc-800 text-zinc-500 dark:text-zinc-400 font-medium">
-                      <th className="py-2.5 px-3">Error</th>
-                      <th className="py-2.5 px-3">Message</th>
-                      <th className="py-2.5 px-3 text-center">Occurrences</th>
-                      <th className="py-2.5 px-3">Last Seen</th>
-                      <th className="py-2.5 px-3">Status</th>
-                      <th className="py-2.5 px-3 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800/50">
-                    {procErrors.map((err) => (
-                      <tr key={err.id} className="hover:bg-zinc-50/50 dark:hover:bg-zinc-800/20">
-                        <td className="py-2.5 px-3 font-mono font-semibold text-rose-600 dark:text-rose-400">
-                          {err.errorName || 'Error'}
-                          <span className="block text-[10px] text-zinc-400 font-normal">
-                            #{err.fingerprint?.slice(0, 8)}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 max-w-sm truncate font-mono text-zinc-700 dark:text-zinc-300">
-                          {err.message}
-                        </td>
-                        <td className="py-2.5 px-3 text-center">
-                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 font-mono">
-                            {err.occurrenceCount || 1}x
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 text-zinc-500 font-mono text-[11px]">
-                          {new Date(err.lastSeenAt).toLocaleString([], {
-                            dateStyle: 'short',
-                            timeStyle: 'short',
-                          })}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          {err.resolved ? (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-600">
-                              <CheckCircle2 size={11} /> Resolved
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-600">
-                              <AlertOctagon size={11} /> Active
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-right space-x-2 whitespace-nowrap">
-                          <button
-                            onClick={() => setSelectedErrorTrace(err)}
-                            className="px-2 py-1 rounded bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 font-medium text-xs transition-colors"
-                          >
-                            Trace
-                          </button>
-                          {!err.resolved && (
-                            <button
-                              onClick={() => handleResolveProcessError(err.id)}
-                              className="px-2 py-1 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-medium text-xs transition-colors"
-                            >
-                              Resolve
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
-          {/* 2. Process Crash History */}
-          <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-sm space-y-4">
-            <div>
-              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-                <Flame size={16} className="text-amber-500" />
-                Crash History & Post-Mortems ({procCrashes.length})
-              </h2>
-              <p className="text-xs text-zinc-500 mt-0.5">
-                Sudden exits, SIGSEGV/SIGTERM signals, and surrounding output buffer logs.
-              </p>
-            </div>
-
-            {procCrashes.length === 0 ? (
-              <div className="p-8 text-center text-xs text-zinc-400">
-                <CheckCircle2 size={24} className="mx-auto text-emerald-500 mb-1.5" />
-                No crash events recorded for {processName}. Process is stable.
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {procCrashes.map((crash) => (
-                  <div
-                    key={crash.id}
-                    className="p-4 bg-zinc-50 dark:bg-zinc-950/60 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-3"
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-mono text-zinc-500">
-                        {new Date(crash.crashedAt).toLocaleString([], {
-                          dateStyle: 'medium',
-                          timeStyle: 'medium',
-                        })}
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-rose-500/10 text-rose-600 font-semibold border border-rose-500/20">
-                          Exit: {crash.exitCode ?? 'N/A'}
-                        </span>
-                        {crash.signal && (
-                          <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-amber-500/10 text-amber-600 border border-amber-500/20">
-                            Signal: {crash.signal}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {crash.logsBefore && crash.logsBefore.length > 0 && (
-                      <div className="p-2.5 bg-zinc-950 rounded-lg font-mono text-[11px] text-zinc-300 max-h-36 overflow-y-auto space-y-0.5">
-                        {crash.logsBefore.map((l: any, i: number) => (
-                          <div key={i} className="flex gap-2">
-                            <span className="text-zinc-600 select-none shrink-0">{l.stream}</span>
-                            <span
-                              className={l.stream === 'stderr' ? 'text-rose-400' : 'text-zinc-300'}
-                            >
-                              {l.message}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
+        <ProcessErrorsTab
+          processName={processName}
+          procErrors={procErrors}
+          procCrashes={procCrashes}
+          onRefreshObservability={loadProcessObservability}
+          onSelectErrorTrace={(err) => setSelectedErrorTrace(err)}
+          onResolveProcessError={handleResolveProcessError}
+        />
       )}
 
-      {/* Tab 3: Custom Actions */}
+      {/* Tab 4: Custom Actions */}
       {activeTab === 'actions' && (
-        <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-sm space-y-4">
-          <div>
-            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-              <PlayCircle size={16} className="text-sky-500" /> Actions
-            </h2>
-            <p className="text-xs text-zinc-500 mt-0.5">
-              Execute runtime functions exposed by the application via PM2 action triggers.
-            </p>
-          </div>
-
-          {actionOutput && (
-            <div className="p-3 rounded-lg bg-zinc-100 dark:bg-zinc-950 border border-zinc-300 dark:border-zinc-800 font-mono text-xs text-zinc-800 dark:text-zinc-200">
-              {actionOutput}
-            </div>
-          )}
-
-          <div className="space-y-2">
-            {processInfo?.availableActions && processInfo.availableActions.length > 0 ? (
-              processInfo.availableActions.map((actionName: string) => (
-                <div
-                  key={actionName}
-                  className="flex items-center justify-between p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800"
-                >
-                  <span className="font-mono text-xs font-semibold text-zinc-900 dark:text-zinc-200">
-                    {actionName}
-                  </span>
-                  <button
-                    onClick={() => handleTriggerCustomAction(actionName)}
-                    className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium transition-colors shadow-sm"
-                  >
-                    Trigger Action
-                  </button>
-                </div>
-              ))
-            ) : (
-              <div className="text-xs text-zinc-500 py-8 text-center">
-                No custom axm actions advertised by this process.
-              </div>
-            )}
-          </div>
-        </div>
+        <ProcessActionsTab
+          processInfo={processInfo}
+          actionOutput={actionOutput}
+          onTriggerCustomAction={handleTriggerCustomAction}
+        />
       )}
 
-      {/* Tab 4: Live Terminal */}
+      {/* Tab 5: Live Terminal */}
       {activeTab === 'terminal' && selectedNodeId && (
         <LiveTerminal nodeId={selectedNodeId} processName={processName} height="h-[28rem]" />
       )}
 
-      {/* Tab 5: Environment & Secrets */}
+      {/* Tab 6: Environment & Secrets */}
       {activeTab === 'env' && (
-        <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-sm">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-                <ShieldAlert size={15} className="text-amber-500" /> Environment Variables & Secrets
-              </h2>
-              <p className="text-[11px] text-zinc-500 mt-0.5">
-                Secret values are masked by default. Revealing any key requires operator permission
-                and is logged to the Audit Trail.
-              </p>
-            </div>
-          </div>
-
-          <div className="border border-zinc-200 dark:border-zinc-800/80 rounded-lg overflow-hidden">
-            <table className="w-full text-left text-xs border-collapse font-mono">
-              <thead>
-                <tr className="border-b border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-500 dark:text-zinc-400">
-                  <th className="py-2.5 px-4 w-1/3">Key</th>
-                  <th className="py-2.5 px-4">Value</th>
-                  <th className="py-2.5 px-4 text-right w-24">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800/50">
-                {Object.keys(envVars).length === 0 ? (
-                  <tr>
-                    <td colSpan={3} className="py-4 text-center text-zinc-400 dark:text-zinc-500">
-                      No custom environment variables found.
-                    </td>
-                  </tr>
-                ) : (
-                  Object.entries(envVars).map(([k, maskedVal]) => {
-                    const isRevealed = revealedKeys[k] !== undefined;
-                    return (
-                      <tr key={k} className="hover:bg-zinc-50 dark:hover:bg-zinc-800/20">
-                        <td className="py-2 px-4 font-semibold text-zinc-800 dark:text-zinc-300">
-                          {k}
-                        </td>
-                        <td className="py-2 px-4 text-zinc-600 dark:text-zinc-400 break-all">
-                          {isRevealed ? (
-                            <span className="text-emerald-600 dark:text-emerald-300 font-bold">
-                              {revealedKeys[k]}
-                            </span>
-                          ) : (
-                            <span className="text-zinc-400 dark:text-zinc-600 tracking-widest">
-                              {maskedVal}
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2 px-4 text-right">
-                          {isRevealed ? (
-                            <button
-                              onClick={() => {
-                                const copy = { ...revealedKeys };
-                                delete copy[k];
-                                setRevealedKeys(copy);
-                              }}
-                              className="p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
-                              title="Mask"
-                            >
-                              <EyeOff size={13} />
-                            </button>
-                          ) : (
-                            <button
-                              onClick={() => handleRevealKey(k)}
-                              className="px-2 py-1 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 rounded text-[11px] flex items-center gap-1 ml-auto border border-zinc-300 dark:border-zinc-700"
-                              title="Reveal value (Audit Logged)"
-                            >
-                              <Eye size={11} /> Reveal
-                            </button>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <ProcessEnvTab
+          envVars={envVars}
+          revealedKeys={revealedKeys}
+          onRevealKey={handleRevealKey}
+          onMaskKey={handleMaskKey}
+        />
       )}
 
       {/* Scale Modal */}
@@ -1206,7 +617,7 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
                 <div>
                   <span className="text-zinc-400">Fingerprint:</span>{' '}
                   <span className="text-zinc-600 dark:text-zinc-400">
-                    {selectedErrorTrace.fingerprint}
+                    {selectedErrorTrace.fingerprint || selectedErrorTrace.id}
                   </span>
                 </div>
               </div>
@@ -1215,7 +626,7 @@ export const ProcessDetailPage: React.FC<ProcessDetailPageProps> = ({ processNam
                 <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 font-mono">
                   {selectedErrorTrace.occurrenceCount || 1} Occurrences
                 </span>
-                {!selectedErrorTrace.resolved && (
+                {selectedErrorTrace.status !== 'resolved' && !selectedErrorTrace.resolved && (
                   <button
                     onClick={() => handleResolveProcessError(selectedErrorTrace.id)}
                     className="px-3 py-1 rounded-lg bg-emerald-600 text-white hover:bg-emerald-500 text-xs font-medium transition-colors"

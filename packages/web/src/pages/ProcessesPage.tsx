@@ -10,6 +10,7 @@ import {
   List,
   Server,
   Cpu,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../api/client.js';
 import { useNodeStore } from '../store/nodeStore.js';
@@ -20,6 +21,9 @@ import { ProcessCard } from '../components/processes/ProcessCard.js';
 import { ProcessLogsDrawer } from '../components/processes/ProcessLogsDrawer.js';
 import { Modal } from '../components/ui/Modal.js';
 import { StatusBadge } from '../components/ui/StatusBadge.js';
+import { NodeScopeBar } from '../components/ui/NodeScopeBar.js';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog.js';
+import { formatUptime } from '../utils/format.js';
 
 export interface ProcessesPageProps {
   readonly onSelectProcess: (procName: string) => void;
@@ -40,6 +44,20 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [namespaceFilter, setNamespaceFilter] = useState('all');
+  const [confirmConfig, setConfirmConfig] = useState<{
+    isOpen: boolean;
+    title: string;
+    message: string | React.ReactNode;
+    confirmLabel?: string;
+    variant?: 'danger' | 'warning' | 'info';
+    onConfirm: () => void;
+  }>({
+    isOpen: false,
+    title: '',
+    message: '',
+    onConfirm: () => {},
+  });
   const [selectedTargets, setSelectedTargets] = useState<
     { nodeId: string; pmId: number | string }[]
   >([]);
@@ -88,7 +106,7 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
   }, [selectedNodeFilter, selectedNodeId, isVisible]);
 
   // Optimistic UI Action Dispatcher with Rollback
-  const handleAction = async (
+  const executeAction = async (
     action: 'start' | 'stop' | 'restart' | 'reload' | 'delete',
     target: string | number,
     nodeId: string,
@@ -97,15 +115,13 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
 
     // Optimistic Update
     setProcesses((prev) =>
-      prev.map((p) => {
-        if (p.nodeId === nodeId && p.pmId === target) {
-          return {
-            ...p,
-            status: action === 'stop' ? 'stopped' : 'online',
-          };
-        }
-        return p;
-      }),
+      action === 'delete'
+        ? prev.filter((p) => !(p.nodeId === nodeId && p.pmId === target))
+        : prev.map((p) =>
+            p.nodeId === nodeId && p.pmId === target
+              ? { ...p, status: action === 'stop' ? 'stopped' : 'online' }
+              : p,
+          ),
     );
 
     try {
@@ -117,6 +133,47 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
       setProcesses(previousProcesses);
       setFeedback(`Failed to execute '${action}': ${err.message}`);
     }
+  };
+
+  const handleAction = async (
+    action: 'start' | 'stop' | 'restart' | 'reload' | 'delete',
+    target: string | number,
+    nodeId: string,
+  ) => {
+    const proc = processes.find((p) => p.nodeId === nodeId && p.pmId === target);
+    const procName = proc?.name || `Process #${target}`;
+
+    if (action === 'delete') {
+      setConfirmConfig({
+        isOpen: true,
+        title: `Delete '${procName}'`,
+        message: `Are you sure you want to delete process #${target} (${procName}) from node ${nodeId}? This removes it from PM2 management.`,
+        confirmLabel: 'Delete Process',
+        variant: 'danger',
+        onConfirm: () => {
+          setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+          executeAction('delete', target, nodeId);
+        },
+      });
+      return;
+    }
+
+    if (action === 'stop') {
+      setConfirmConfig({
+        isOpen: true,
+        title: `Stop '${procName}'`,
+        message: `Are you sure you want to stop '${procName}'? It will halt execution and cease processing traffic until restarted.`,
+        confirmLabel: 'Stop Process',
+        variant: 'danger',
+        onConfirm: () => {
+          setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+          executeAction('stop', target, nodeId);
+        },
+      });
+      return;
+    }
+
+    await executeAction(action, target, nodeId);
   };
 
   // Cross-Node Batch Action Dispatcher
@@ -137,6 +194,27 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
       setProcesses(previousProcesses);
       setFeedback(`Batch action failed: ${err.message}`);
     }
+  };
+
+  const requestBatchAction = (action: 'start' | 'stop' | 'restart' | 'reload' | 'delete') => {
+    if (selectedTargets.length === 0) return;
+
+    if (action === 'delete' || action === 'stop') {
+      setConfirmConfig({
+        isOpen: true,
+        title: `Batch ${action === 'delete' ? 'Delete' : 'Stop'} (${selectedTargets.length} processes)`,
+        message: `Are you sure you want to ${action} ${selectedTargets.length} selected process(es) across the cluster?`,
+        confirmLabel: `${action === 'delete' ? 'Delete' : 'Stop'} All`,
+        variant: 'danger',
+        onConfirm: () => {
+          setConfirmConfig((prev) => ({ ...prev, isOpen: false }));
+          handleBatchAction(action);
+        },
+      });
+      return;
+    }
+
+    handleBatchAction(action);
   };
 
   const handleScale = async () => {
@@ -160,6 +238,15 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
     }
   };
 
+  // Unique namespaces across loaded processes
+  const namespaces = Array.from(
+    new Set(
+      processes
+        .map((p) => p.namespace || (p as any).pm2_env?.namespace || 'default')
+        .filter(Boolean),
+    ),
+  ).sort();
+
   // Filtering
   const filteredProcesses = processes.filter((proc) => {
     const matchesSearch =
@@ -169,8 +256,15 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
       proc.git?.branch?.toLowerCase().includes(search.toLowerCase());
 
     const matchesStatus = statusFilter === 'all' || proc.status === statusFilter;
-    return matchesSearch && matchesStatus;
+    const procNs = proc.namespace || (proc as any).pm2_env?.namespace || 'default';
+    const matchesNamespace = namespaceFilter === 'all' || procNs === namespaceFilter;
+    return matchesSearch && matchesStatus && matchesNamespace;
   });
+
+  // Reset pagination whenever filters change
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search, statusFilter, namespaceFilter, selectedNodeFilter, selectedNodeId]);
 
   const totalPages = Math.ceil(filteredProcesses.length / pageSize) || 1;
   const paginatedProcesses = filteredProcesses.slice(
@@ -196,6 +290,9 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
 
   return (
     <div className={`w-full ${isCompact ? 'space-y-3 sm:space-y-4' : 'space-y-5'}`}>
+      {/* Cluster Node Scope Indicator */}
+      <NodeScopeBar className="shadow-xs" />
+
       {/* Header & View Controls */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-1 border-b border-zinc-200/60 dark:border-zinc-800/60">
         <div>
@@ -295,6 +392,21 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
             <option value="stopped">Stopped</option>
             <option value="errored">Errored</option>
           </select>
+
+          {namespaces.length > 1 && (
+            <select
+              value={namespaceFilter}
+              onChange={(e) => setNamespaceFilter(e.target.value)}
+              className="bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-800 dark:text-zinc-200 font-medium cursor-pointer font-mono"
+            >
+              <option value="all">All Namespaces</option>
+              {namespaces.map((ns) => (
+                <option key={ns} value={ns}>
+                  ns: {ns}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         {/* Batch Actions */}
@@ -306,7 +418,7 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
 
             {/* Batch Graceful Reload */}
             <button
-              onClick={() => handleBatchAction('reload')}
+              onClick={() => requestBatchAction('reload')}
               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 text-xs font-semibold hover:bg-amber-500/20 transition-colors"
               title="Graceful Reload all selected processes (Zero Downtime)"
             >
@@ -315,7 +427,7 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
 
             {/* Batch Restart */}
             <button
-              onClick={() => handleBatchAction('restart')}
+              onClick={() => requestBatchAction('restart')}
               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-500/10 text-blue-600 dark:text-blue-400 border border-blue-500/20 text-xs font-semibold hover:bg-blue-500/20 transition-colors"
               title="Hard Restart all selected processes"
             >
@@ -324,11 +436,20 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
 
             {/* Batch Stop */}
             <button
-              onClick={() => handleBatchAction('stop')}
+              onClick={() => requestBatchAction('stop')}
               className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 text-xs font-semibold hover:bg-rose-500/20 transition-colors"
               title="Stop all selected processes"
             >
               <Square size={13} /> Stop
+            </button>
+
+            {/* Batch Delete */}
+            <button
+              onClick={() => requestBatchAction('delete')}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-500/10 text-zinc-600 dark:text-zinc-400 border border-zinc-500/20 text-xs font-semibold hover:bg-rose-500/20 hover:text-rose-600 dark:hover:text-rose-400 hover:border-rose-500/30 transition-colors"
+              title="Delete all selected processes from PM2"
+            >
+              <Trash2 size={13} /> Delete
             </button>
           </div>
         )}
@@ -438,9 +559,7 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
                         })()}
                       </td>
                       <td className={padClass}>{proc.restarts ?? 0}</td>
-                      <td className={padClass}>
-                        {proc.uptime ? `${Math.floor(proc.uptime / 60)}m` : '0s'}
-                      </td>
+                      <td className={padClass}>{formatUptime(proc.uptime)}</td>
                       <td className={`${padClass} text-right`}>
                         <div className="flex items-center justify-end gap-1">
                           <button
@@ -606,6 +725,17 @@ export const ProcessesPage: React.FC<ProcessesPageProps> = ({ onSelectProcess })
         process={activeLogsProc}
         isOpen={!!activeLogsProc}
         onClose={() => setActiveLogsProc(null)}
+      />
+
+      {/* Confirmation Modal */}
+      <ConfirmDialog
+        isOpen={confirmConfig.isOpen}
+        title={confirmConfig.title}
+        message={confirmConfig.message}
+        confirmLabel={confirmConfig.confirmLabel}
+        variant={confirmConfig.variant}
+        onConfirm={confirmConfig.onConfirm}
+        onCancel={() => setConfirmConfig((prev) => ({ ...prev, isOpen: false }))}
       />
     </div>
   );

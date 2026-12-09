@@ -15,14 +15,32 @@ import {
   Check,
   Zap,
   LogOut,
+  Users,
 } from 'lucide-react';
 import { api } from '../api/client.js';
+import { useAuthStore } from '../store/authStore.js';
 import { TwoFactorSetupModal } from '../components/security/TwoFactorSetupModal.js';
 import { ChangePasswordModal } from '../components/security/ChangePasswordModal.js';
+import { ConfirmDialog } from '../components/ui/ConfirmDialog.js';
 
 export const SettingsPage: React.FC = () => {
+  const { user: currentUser } = useAuthStore();
+  const isAdmin = currentUser?.roleName === 'admin';
   const [activeTab, setActiveTab] = useState<'cluster' | 'security'>('cluster');
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    isOpen: boolean;
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    variant?: 'danger' | 'warning' | 'info';
+    onConfirm: () => void;
+  }>({
+    isOpen: false,
+    title: '',
+    message: '',
+    onConfirm: () => {},
+  });
 
   // Cluster Policies
   const [settings, setSettings] = useState<any>({
@@ -53,6 +71,13 @@ export const SettingsPage: React.FC = () => {
   // Sessions & Tokens
   const [sessions, setSessions] = useState<any[]>([]);
   const [tokens, setTokens] = useState<any[]>([]);
+  const [users, setUsers] = useState<any[]>([]);
+  const [newUserForm, setNewUserForm] = useState({
+    username: '',
+    email: '',
+    password: '',
+    roleName: 'operator' as 'admin' | 'operator' | 'viewer',
+  });
 
   // New PAT Form Modal
   const [isCreateTokenModalOpen, setIsCreateTokenModalOpen] = useState(false);
@@ -80,6 +105,9 @@ export const SettingsPage: React.FC = () => {
     api.get2FAStatus().then(setTwoFactorStatus).catch(console.error);
     api.getSessions().then(setSessions).catch(console.error);
     api.getApiTokens().then(setTokens).catch(console.error);
+    if (isAdmin) {
+      api.getUsers().then(setUsers).catch(console.error);
+    }
   };
 
   const handleSaveClusterSettings = async (e: React.FormEvent) => {
@@ -138,8 +166,7 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const handleRevokeAllOtherSessions = async () => {
-    if (!confirm('Revoke all other active sessions across devices?')) return;
+  const executeRevokeAllOtherSessions = async () => {
     try {
       await api.revokeAllOtherSessions();
       loadSecurityData();
@@ -147,6 +174,20 @@ export const SettingsPage: React.FC = () => {
     } catch (err: any) {
       alert(`Failed to revoke other sessions: ${err.message}`);
     }
+  };
+
+  const handleRevokeAllOtherSessions = () => {
+    setConfirmDialog({
+      isOpen: true,
+      title: 'Revoke All Other Sessions',
+      message: 'Are you sure you want to revoke all other active sessions across devices? You will remain logged in only on this device.',
+      confirmLabel: 'Revoke Sessions',
+      variant: 'warning',
+      onConfirm: () => {
+        setConfirmDialog((c) => ({ ...c, isOpen: false }));
+        executeRevokeAllOtherSessions();
+      },
+    });
   };
 
   const handleCreateToken = async (e: React.FormEvent) => {
@@ -161,13 +202,7 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
-  const handleRevokeToken = async (tokenId: string) => {
-    if (
-      !confirm(
-        'Are you sure you want to revoke this Personal Access Token? Any CI/CD pipelines using it will fail.',
-      )
-    )
-      return;
+  const executeRevokeToken = async (tokenId: string) => {
     try {
       await api.revokeApiToken(tokenId);
       loadSecurityData();
@@ -176,11 +211,55 @@ export const SettingsPage: React.FC = () => {
     }
   };
 
+  const handleRevokeToken = (tokenId: string) => {
+    setConfirmDialog({
+      isOpen: true,
+      title: 'Revoke Personal Access Token',
+      message: 'Are you sure you want to revoke this Personal Access Token? Any CI/CD pipelines or scripts using it will immediately lose access.',
+      confirmLabel: 'Revoke Token',
+      variant: 'danger',
+      onConfirm: () => {
+        setConfirmDialog((c) => ({ ...c, isOpen: false }));
+        executeRevokeToken(tokenId);
+      },
+    });
+  };
+
   const toggleTokenPermission = (perm: string) => {
     if (newTokenPerms.includes(perm)) {
       setNewTokenPerms(newTokenPerms.filter((p) => p !== perm));
     } else {
       setNewTokenPerms([...newTokenPerms, perm]);
+    }
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.createUser(newUserForm);
+      setNewUserForm({ username: '', email: '', password: '', roleName: 'operator' });
+      loadSecurityData();
+      setFeedback('User created.');
+    } catch (err: any) {
+      setFeedback(`Failed to create user: ${err.message}`);
+    }
+  };
+
+  const handleRoleChange = async (userId: string, roleName: 'admin' | 'operator' | 'viewer') => {
+    try {
+      await api.updateUserRole(userId, roleName);
+      loadSecurityData();
+    } catch (err: any) {
+      setFeedback(`Failed to update role: ${err.message}`);
+    }
+  };
+
+  const handleDeleteUser = async (userId: string) => {
+    try {
+      await api.deleteUser(userId);
+      loadSecurityData();
+    } catch (err: any) {
+      setFeedback(`Failed to delete user: ${err.message}`);
     }
   };
 
@@ -596,6 +675,100 @@ export const SettingsPage: React.FC = () => {
               </div>
             )}
           </div>
+
+          {isAdmin && (
+            <div className="bg-white dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800/80 rounded-xl p-5 shadow-sm space-y-4">
+              <div>
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
+                  <Users size={16} className="text-emerald-500" /> Users &amp; RBAC Roles
+                </h2>
+                <p className="text-xs text-zinc-500 mt-0.5">
+                  Create cluster users and manage admin, operator, or read-only viewer roles.
+                </p>
+              </div>
+
+              <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                <input
+                  type="text"
+                  required
+                  placeholder="Username"
+                  value={newUserForm.username}
+                  onChange={(e) => setNewUserForm({ ...newUserForm, username: e.target.value })}
+                  className="bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs"
+                />
+                <input
+                  type="email"
+                  required
+                  placeholder="Email"
+                  value={newUserForm.email}
+                  onChange={(e) => setNewUserForm({ ...newUserForm, email: e.target.value })}
+                  className="bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs"
+                />
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  placeholder="Password (8+ chars)"
+                  value={newUserForm.password}
+                  onChange={(e) => setNewUserForm({ ...newUserForm, password: e.target.value })}
+                  className="bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs"
+                />
+                <select
+                  value={newUserForm.roleName}
+                  onChange={(e) => setNewUserForm({ ...newUserForm, roleName: e.target.value as any })}
+                  className="bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs"
+                >
+                  <option value="operator">operator</option>
+                  <option value="viewer">viewer</option>
+                  <option value="admin">admin</option>
+                </select>
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 bg-zinc-900 dark:bg-zinc-100 text-zinc-100 dark:text-zinc-950 rounded-lg text-xs font-semibold"
+                >
+                  Add User
+                </button>
+              </form>
+
+              <div className="space-y-2">
+                {users.map((u) => (
+                  <div
+                    key={u.id}
+                    className="flex items-center justify-between p-2.5 rounded-lg bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800 text-xs"
+                  >
+                    <div>
+                      <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        {u.username}
+                      </span>{' '}
+                      <span className="text-zinc-500">({u.email})</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={u.roleName}
+                        disabled={u.id === currentUser?.id}
+                        onChange={(e) => handleRoleChange(u.id, e.target.value as any)}
+                        className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded px-2 py-1 text-xs disabled:opacity-50"
+                      >
+                        <option value="admin">admin</option>
+                        <option value="operator">operator</option>
+                        <option value="viewer">viewer</option>
+                      </select>
+                      {u.id !== currentUser?.id && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteUser(u.id)}
+                          className="p-1 text-zinc-400 hover:text-rose-500"
+                          title="Delete User"
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -800,6 +973,17 @@ export const SettingsPage: React.FC = () => {
         isOpen={isChangePasswordOpen}
         onClose={() => setIsChangePasswordOpen(false)}
         isForced={false}
+      />
+
+      {/* Confirmation Modal */}
+      <ConfirmDialog
+        isOpen={confirmDialog.isOpen}
+        title={confirmDialog.title}
+        message={confirmDialog.message}
+        confirmLabel={confirmDialog.confirmLabel}
+        variant={confirmDialog.variant}
+        onConfirm={confirmDialog.onConfirm}
+        onCancel={() => setConfirmDialog((c) => ({ ...c, isOpen: false }))}
       />
     </div>
   );

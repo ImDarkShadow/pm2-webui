@@ -124,7 +124,7 @@ export const AuditPage: React.FC = () => {
           </button>
           <span className="font-mono text-zinc-800 dark:text-zinc-300">Page {page}</span>
           <button
-            disabled={logs.length < 25}
+            disabled={page * 25 >= total}
             onClick={() => setPage(page + 1)}
             className="px-2.5 py-1 rounded bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 disabled:opacity-40 hover:bg-zinc-50 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-300 shadow-sm"
           >

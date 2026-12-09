@@ -43,7 +43,7 @@ export const ErrorTracingPage: React.FC = () => {
       if (activeSubTab === 'traces') {
         const data = await api.getErrorTraces(activeNodeId, {
           processName: processFilter !== 'all' ? processFilter : undefined,
-          resolved: unresolvedOnly ? false : undefined,
+          status: unresolvedOnly ? 'unresolved' : 'all',
           search: searchQuery || undefined,
           limit: 100,
         });
@@ -72,10 +72,10 @@ export const ErrorTracingPage: React.FC = () => {
     try {
       await api.resolveErrorTrace(activeNodeId, errorId);
       setTraces((prev) =>
-        prev.map((t) => (t.id === errorId ? { ...t, resolved: true, resolvedAt: Date.now() } : t)),
+        prev.map((t) => (t.id === errorId ? { ...t, status: 'resolved', resolved: true, resolvedAt: Date.now() } : t)),
       );
       if (selectedTrace?.id === errorId) {
-        setSelectedTrace((prev: any) => ({ ...prev, resolved: true, resolvedAt: Date.now() }));
+        setSelectedTrace((prev: any) => ({ ...prev, status: 'resolved', resolved: true, resolvedAt: Date.now() }));
       }
     } catch (err: any) {
       alert(`Failed to resolve error trace: ${err.message}`);
@@ -93,7 +93,7 @@ export const ErrorTracingPage: React.FC = () => {
       const matchMsg = t.message?.toLowerCase().includes(q);
       const matchName = t.errorName?.toLowerCase().includes(q);
       const matchProc = t.processName?.toLowerCase().includes(q);
-      const matchFingerprint = t.fingerprint?.toLowerCase().includes(q);
+      const matchFingerprint = (t.fingerprint || t.id)?.toLowerCase().includes(q);
       if (!matchMsg && !matchName && !matchProc && !matchFingerprint) return false;
     }
     return true;
@@ -248,7 +248,7 @@ export const ErrorTracingPage: React.FC = () => {
                 </tr>
               ) : (
                 filteredTraces.map((trace) => {
-                  const isResolved = Boolean(trace.resolved);
+                  const isResolved = trace.status === 'resolved' || Boolean(trace.resolved);
                   return (
                     <tr
                       key={trace.id}
@@ -256,11 +256,11 @@ export const ErrorTracingPage: React.FC = () => {
                     >
                       <td className="py-3 px-4">
                         <div className="flex flex-col gap-1">
-                          <span className="font-semibold text-zinc-900 dark:text-zinc-100 font-mono text-xs text-rose-600 dark:text-rose-400">
+                          <span className="font-semibold font-mono text-xs text-rose-600 dark:text-rose-400">
                             {trace.errorName || 'Error'}
                           </span>
                           <span className="text-[10px] font-mono text-zinc-400">
-                            #{trace.fingerprint?.slice(0, 10)}
+                            #{(trace.fingerprint || trace.id)?.slice(0, 10)}
                           </span>
                         </div>
                       </td>
@@ -427,7 +427,7 @@ export const ErrorTracingPage: React.FC = () => {
                 <div>
                   <span className="text-zinc-400">Fingerprint:</span>{' '}
                   <span className="text-zinc-600 dark:text-zinc-400">
-                    {selectedTrace.fingerprint}
+                    {selectedTrace.fingerprint || selectedTrace.id}
                   </span>
                 </div>
               </div>
@@ -436,7 +436,7 @@ export const ErrorTracingPage: React.FC = () => {
                 <span className="px-2.5 py-1 rounded-full text-xs font-bold bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 font-mono">
                   {selectedTrace.occurrenceCount || 1} Occurrences
                 </span>
-                {!selectedTrace.resolved && (
+                {selectedTrace.status !== 'resolved' && !selectedTrace.resolved && (
                   <button
                     onClick={() => handleResolve(selectedTrace.id)}
                     className="px-3 py-1 rounded-lg bg-emerald-600 text-white hover:bg-emerald-500 text-xs font-medium transition-colors"

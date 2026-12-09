@@ -6,10 +6,12 @@ import { MetricsAreaChart } from '../components/charts/MetricsAreaChart.js';
 import { LiveThroughputChart } from '../components/charts/LiveThroughputChart.js';
 
 import { usePreferencesStore } from '../store/preferencesStore.js';
+import { usePageVisibility } from '../hooks/usePageVisibility.js';
 
 export const MonitoringPage: React.FC = () => {
-  const { selectedNodeId, nodes, setNodes } = useNodeStore();
+  const { selectedNodeId, setNodes } = useNodeStore();
   const { density } = usePreferencesStore();
+  const isVisible = usePageVisibility();
   const isCompact = (density as any) === 'compact';
 
   const [timeRange, setTimeRange] = useState('24h');
@@ -79,7 +81,7 @@ export const MonitoringPage: React.FC = () => {
             rawTimestamp: m.timestamp,
             cpu: m.cpuUsage ?? 0,
             memory: memPercent,
-            swap: Math.round(((m.swapUsed || 0) / ((m.swapUsed || 0) + 1)) * 100),
+            swap: 0,
             disk: Math.round((m.diskUsed || 0) / 1024 / 1024 / 1024),
             rx: Math.round((m.networkRx || 0) / 1024),
             tx: Math.round((m.networkTx || 0) / 1024),
@@ -109,7 +111,10 @@ export const MonitoringPage: React.FC = () => {
           rawTimestamp: now,
           cpu: h.cpu?.usagePercent ?? 0,
           memory: memPercent,
-          swap: Math.round(((h.memory?.swapUsed || 0) / ((h.memory?.swapUsed || 0) + 1)) * 100),
+          swap:
+            h.memory?.swapTotal > 0
+              ? Math.round(((h.memory.swapUsed || 0) / h.memory.swapTotal) * 100)
+              : 0,
           disk: h.disk?.usagePercent ?? 0,
           rx: Math.round((h.network?.rxSec || 0) / 1024),
           tx: Math.round((h.network?.txSec || 0) / 1024),
@@ -131,16 +136,17 @@ export const MonitoringPage: React.FC = () => {
   };
 
   useEffect(() => {
+    if (!isVisible) return;
     fetchMetrics();
     const pollMs =
       timeRange === '30d' || timeRange === '7d'
         ? 30000
         : timeRange === '24h'
           ? 10000
-          : 3000;
+          : 5000;
     const interval = setInterval(fetchMetrics, pollMs);
     return () => clearInterval(interval);
-  }, [selectedNodeId, timeRange, nodes]);
+  }, [selectedNodeId, timeRange, isVisible]);
 
   const formatBytes = (bytes?: number): string => {
     if (!bytes || bytes <= 0) return '0 GB';
@@ -264,7 +270,7 @@ export const MonitoringPage: React.FC = () => {
           </div>
           <span className="mt-2 text-[11px] text-zinc-500">
             Avg Latency:{' '}
-            {currentMetrics?.avgLatencyMs ? `${currentMetrics.avgLatencyMs} ms` : '< 1 ms'}
+            {currentMetrics?.avgLatencyMs ? `${currentMetrics.avgLatencyMs} ms` : 'N/A'}
           </span>
         </div>
 
@@ -278,9 +284,10 @@ export const MonitoringPage: React.FC = () => {
           </div>
           <div className="mt-2.5 flex items-baseline gap-2">
             <span className="text-2xl font-bold text-zinc-900 dark:text-zinc-100 font-mono">
-              {currentMetrics?.avgEventLoopDelayMs
+              {currentMetrics?.avgEventLoopDelayMs !== undefined &&
+              currentMetrics?.avgEventLoopDelayMs !== null
                 ? `${currentMetrics.avgEventLoopDelayMs} ms`
-                : '0.5 ms'}
+                : 'N/A'}
             </span>
             <span className="text-xs text-zinc-500">loop delay</span>
           </div>
