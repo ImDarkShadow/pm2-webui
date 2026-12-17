@@ -50,13 +50,23 @@ if (command === '--version' || command === '-v') {
   process.exit(0);
 }
 
+const [major, minor] = process.versions.node.split('.').map(Number);
+if (major < 22 || (major === 22 && minor < 13)) {
+  console.error(
+    `Error: pm2-webui requires Node.js >=22.13.0 (detected ${process.version}). ` +
+      `Upgrade Node.js to enable built-in node:sqlite support.`,
+  );
+  process.exit(1);
+}
+
 let targetScript;
 const remainingArgs =
   command === 'master' || command === 'server' || command === 'agent' || command === 'worker'
     ? args.slice(1)
     : args;
 
-if (command === 'agent' || command === 'worker') {
+const isAgentCmd = command === 'agent' || command === 'worker';
+if (isAgentCmd) {
   targetScript = fs.existsSync(path.join(rootDir, 'dist/agent.js'))
     ? path.join(rootDir, 'dist/agent.js')
     : path.join(rootDir, 'packages/agent-core/dist/index.js');
@@ -66,10 +76,24 @@ if (command === 'agent' || command === 'worker') {
     : path.join(rootDir, 'packages/master/dist/index.js');
 }
 
-const child = spawn(process.execPath, [targetScript, ...remainingArgs], {
+const hasHeapFlag = (process.env.NODE_OPTIONS || '').includes('--max-old-space-size');
+const nodeFlags = hasHeapFlag ? [] : [`--max-old-space-size=${isAgentCmd ? 128 : 256}`];
+
+const child = spawn(process.execPath, [...nodeFlags, targetScript, ...remainingArgs], {
   stdio: 'inherit',
-  env: process.env,
+  env: {
+    ...process.env,
+    WEB_DIST_PATH: process.env.WEB_DIST_PATH || path.join(rootDir, 'packages/web/dist'),
+  },
 });
+
+const forwardSignal = (signal) => {
+  if (child && !child.killed) {
+    child.kill(signal);
+  }
+};
+process.on('SIGINT', () => forwardSignal('SIGINT'));
+process.on('SIGTERM', () => forwardSignal('SIGTERM'));
 
 child.on('exit', (code, signal) => {
   if (signal) {

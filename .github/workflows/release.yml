@@ -1,0 +1,85 @@
+name: Release Package Tarball
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  pack-and-release:
+    name: Build, Smoke Test & Pack
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.23.0
+
+      - name: Install Dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build & Bundle
+        run: pnpm build
+
+      - name: Typecheck, Lint & Test
+        run: |
+          pnpm run typecheck
+          pnpm run lint
+          pnpm test
+
+      - name: Pack npm Tarball
+        id: pack
+        run: |
+          mkdir -p release-assets
+          TARBALL=$(npm pack --ignore-scripts --pack-destination release-assets | tail -n 1)
+          echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+          sha256sum "release-assets/${TARBALL}" > release-assets/checksums.sha256
+          ls -lh release-assets
+
+      - name: Smoke Test Installed Tarball (only pm2 dependency)
+        run: |
+          SMOKE_DIR=$(mktemp -d)
+          DATA_DIR=$(mktemp -d)
+          trap 'rm -rf "$SMOKE_DIR" "$DATA_DIR"' EXIT
+          cd "$SMOKE_DIR"
+          npm init -y > /dev/null
+          npm install --omit=dev --no-audit --no-fund "${{ github.workspace }}/release-assets/${{ steps.pack.outputs.tarball }}"
+          ./node_modules/.bin/pm2-webui --version
+          PORT=39199 MASTER_DATA_DIR="$DATA_DIR" NODE_ENV=production ./node_modules/.bin/pm2-webui > "$DATA_DIR/out.log" 2>&1 &
+          PID=$!
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:39199/ > /dev/null 2>&1; then break; fi
+            sleep 0.2
+          done
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:39199/)" = "200"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:39199/processes/local/api)" = "200"
+          kill -TERM "$PID" || true
+          wait "$PID" || true
+
+      - name: Upload Tarball Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pm2-webui-tarball
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          draft: false
+          prerelease: false

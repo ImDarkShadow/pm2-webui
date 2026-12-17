@@ -100,7 +100,7 @@ if ! command -v node &> /dev/null; then
         curl -fsSL https://rpm.nodesource.com/setup_22.x | sudo bash -
         sudo dnf install -y nodejs
     else
-        echo -e "${RED}❌ Please install Node.js 20+ manually and rerun this script.${NC}"
+        echo -e "${RED}❌ Please install Node.js 22.13+ manually and rerun this script.${NC}"
         exit 1
     fi
 fi
@@ -129,7 +129,7 @@ MASTER_WS_URL=${MASTER_URL}
 AGENT_HOSTNAME=${AGENT_HOSTNAME}
 JOIN_TOKEN=${JOIN_TOKEN}
 AGENT_PORT=${AGENT_PORT}
-DATA_DIR=${INSTALL_DIR}/data
+AGENT_DATA_DIR=${INSTALL_DIR}/data
 NODE_ENV=production
 EOF
 
